@@ -50,11 +50,13 @@ export const SignInPage: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const urlMode = searchParams.get('mode');
+  const oauthError = searchParams.get('oauth_error');
 
   const { 
     signInWithGoogle, 
     signInWithEmail, 
     signUpWithEmail, 
+    resendConfirmationEmail,
     resetPassword, 
     updateUserPassword,
     showToast 
@@ -79,6 +81,8 @@ export const SignInPage: React.FC = () => {
   const [isLoading, setIsLoading] = useState(false);
   const [authError, setAuthError] = useState('');
   const [resetMessage, setResetMessage] = useState('');
+  const [canResendEmail, setCanResendEmail] = useState(false);
+  const [isResending, setIsResending] = useState(false);
 
   // Synchronize url mode
   useEffect(() => {
@@ -87,11 +91,41 @@ export const SignInPage: React.FC = () => {
     }
   }, [urlMode]);
 
+  // Synchronize oauth error from URL if redirected from AuthCallback
+  useEffect(() => {
+    if (oauthError) {
+      setAuthError(oauthError);
+    }
+  }, [oauthError]);
+
   // Clear errors on mode switch
   const switchMode = (newMode: AuthMode) => {
     setAuthError('');
     setResetMessage('');
+    setCanResendEmail(false);
     setMode(newMode);
+  };
+
+  const handleResendConfirmation = async () => {
+    if (!email.trim()) {
+      setAuthError('Please enter your email address to resend confirmation.');
+      return;
+    }
+    setIsResending(true);
+    try {
+      const res = await resendConfirmationEmail(email.trim());
+      if (res.error) {
+        setAuthError(res.error);
+      } else {
+        setResetMessage('Confirmation email resent! Please check your inbox and spam folder.');
+        setCanResendEmail(false);
+        setAuthError('');
+      }
+    } catch (err: any) {
+      setAuthError(err?.message || 'Could not resend confirmation email.');
+    } finally {
+      setIsResending(false);
+    }
   };
 
   // Password requirement evaluations
@@ -120,6 +154,7 @@ export const SignInPage: React.FC = () => {
   const handleEmailSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError('');
+    setCanResendEmail(false);
 
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     if (!email.trim() || !emailRegex.test(email.trim())) {
@@ -137,6 +172,9 @@ export const SignInPage: React.FC = () => {
       const res = await signInWithEmail(email.trim(), password);
       if (res.error) {
         setAuthError(res.error);
+        if (res.isEmailUnconfirmed) {
+          setCanResendEmail(true);
+        }
         return;
       }
       if (res.registered) {
@@ -155,6 +193,7 @@ export const SignInPage: React.FC = () => {
   const handleEmailSignUp = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError('');
+    setCanResendEmail(false);
 
     if (!fullName.trim()) {
       setAuthError('Please enter your full name.');
@@ -186,6 +225,7 @@ export const SignInPage: React.FC = () => {
       }
       if (res.needsEmailConfirmation) {
         setResetMessage('Account created! Please check your email inbox to confirm your account before signing in.');
+        setCanResendEmail(true);
         return;
       }
       navigate('/register', { replace: true });
@@ -318,9 +358,23 @@ export const SignInPage: React.FC = () => {
             
             {/* Global Error Banner */}
             {authError && (
-              <div className="p-3.5 mb-5 rounded-xl bg-rose-50 dark:bg-rose-950/60 border border-rose-300 dark:border-rose-800 text-xs text-rose-800 dark:text-rose-300 flex items-start gap-2">
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span className="leading-relaxed">{authError}</span>
+              <div className="p-3.5 mb-5 rounded-xl bg-rose-50 dark:bg-rose-950/60 border border-rose-300 dark:border-rose-800 text-xs text-rose-800 dark:text-rose-300">
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span className="leading-relaxed">{authError}</span>
+                </div>
+                {canResendEmail && (
+                  <div className="mt-2.5 pt-2 border-t border-rose-200 dark:border-rose-800/60 pl-6">
+                    <button
+                      type="button"
+                      disabled={isResending}
+                      onClick={handleResendConfirmation}
+                      className="font-bold underline text-rose-900 dark:text-rose-200 hover:opacity-80 disabled:opacity-50 cursor-pointer"
+                    >
+                      {isResending ? 'Resending email...' : 'Resend confirmation email'}
+                    </button>
+                  </div>
+                )}
               </div>
             )}
 

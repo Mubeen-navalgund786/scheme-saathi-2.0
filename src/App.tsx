@@ -26,6 +26,34 @@ const ProfilePage = React.lazy(() =>
 );
 
 /**
+ * AuthRedirectHandler
+ * Handles incoming OAuth or password recovery redirects without triggering
+ * destructive full-page browser reloads (which abort in-flight PKCE exchanges).
+ */
+function AuthRedirectHandler() {
+  const location = useLocation();
+
+  React.useEffect(() => {
+    const search = window.location.search;
+    const hash = window.location.hash;
+
+    const hasAuthParam =
+      search.includes('code=') ||
+      search.includes('error=') ||
+      (hash.includes('code=') && !hash.includes('/auth/callback')) ||
+      (hash.includes('error=') && !hash.includes('/auth/callback'));
+
+    // If an OAuth code or error is present and we're not yet on /auth/callback,
+    // transition the hash route to #/auth/callback without clearing window.location.search.
+    if (hasAuthParam && location.pathname !== '/auth/callback') {
+      window.location.hash = '#/auth/callback';
+    }
+  }, [location.pathname]);
+
+  return null;
+}
+
+/**
  * Route Guard Component
  * Enforces sign-in and registration rules:
  * - If not signed in, redirect to /signin
@@ -111,6 +139,7 @@ export default function App() {
   return (
     <AppProvider>
       <HashRouter>
+        <AuthRedirectHandler />
         <React.Suspense fallback={<PageLoader />}>
           <Routes>
             {/* Public/Open routes */}

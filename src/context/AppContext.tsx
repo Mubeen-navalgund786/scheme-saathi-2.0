@@ -51,11 +51,14 @@ interface AppContextType {
   resolvedTheme: 'light' | 'dark';
   setTheme: (theme: 'light' | 'dark' | 'system') => void;
   toggleTheme: () => void;
+  setUser: (user: UserSession | null) => void;
   
   // Auth & Profile
   signInWithGoogle: () => Promise<{ error?: string }>;
-  signInWithEmail: (email: string, password: string) => Promise<{ error?: string; session?: any; registered?: boolean }>;
+  signInWithEmail: (email: string, password: string) => Promise<{ error?: string; session?: any; registered?: boolean; isEmailUnconfirmed?: boolean }>;
   signUpWithEmail: (email: string, password: string, fullName?: string) => Promise<{ error?: string; session?: any; needsEmailConfirmation?: boolean; message?: string }>;
+  resendConfirmationEmail: (email: string) => Promise<{ error?: string; success?: boolean }>;
+  fetchProfileForUser: (userId: string, userEmail?: string, userPhone?: string, userMetadata?: any) => Promise<UserSession | null>;
   resetPassword: (email: string) => Promise<{ error?: string; message?: string }>;
   updateUserPassword: (newPassword: string) => Promise<{ error?: string; success?: boolean }>;
   signInAsAsha: (emailOverride?: string) => UserSession;
@@ -150,7 +153,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       return getUser();
     }
     try {
-      const { data: profile, error } = await supabase
+      let { data: profile, error } = await supabase
         .from('profiles')
         .select('*')
         .eq('id', userId)
@@ -158,6 +161,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
       if (error) {
         console.error('Error fetching user profile from Supabase:', error);
+      }
+
+      // Check if an existing profile exists with this verified email (for secure Google account linking)
+      if (!profile && userEmail) {
+        const { data: profileByEmail } = await supabase
+          .from('profiles')
+          .select('*')
+          .eq('email', userEmail.toLowerCase().trim())
+          .maybeSingle();
+
+        if (profileByEmail) {
+          profile = profileByEmail;
+        }
       }
 
       const metaName = userMetadata?.full_name || userMetadata?.name;
@@ -187,39 +203,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
         saveUser(userSession);
         return userSession;
       } else {
-        const userSession: UserSession = {
-          id: userId,
-          signedIn: true,
-          registered: false,
-          name: metaName || 'Citizen',
-          email: userEmail,
-          phone: userPhone,
-          state: 'Uttar Pradesh',
-          language: 'English',
-          categories: [],
-          notifyInApp: true,
-          notifyEmail: true,
-        };
-        saveUser(userSession);
-        return userSession;
+        // No existing Scheme Saathi profile found for this identity
+        return null;
       }
     } catch (err) {
       console.error('Unexpected error fetching profile:', err);
-      const fallback: UserSession = {
-        id: userId,
-        signedIn: true,
-        registered: false,
-        name: userMetadata?.full_name || userMetadata?.name || 'Citizen',
-        email: userEmail,
-        phone: userPhone,
-        state: 'Uttar Pradesh',
-        language: 'English',
-        categories: [],
-        notifyInApp: true,
-        notifyEmail: true,
-      };
-      saveUser(fallback);
-      return fallback;
+      return null;
     }
   }, []);
 
@@ -233,6 +222,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setIsAuthLoading(false);
         return;
       }
+
+      // Check if an auth code / token is currently being processed in the URL
+      const hasAuthParamsInUrl = 
+        window.location.search.includes('code=') || 
+        window.location.hash.includes('code=') || 
+        window.location.hash.includes('access_token=');
 
       try {
         const { data: { session }, error } = await supabase.auth.getSession();
@@ -254,13 +249,25 @@ export function AppProvider({ children }: { children: ReactNode }) {
             }
           }
         } else if (isMounted) {
-          setUser(null);
+          // If auth params are in the URL, don't clear the session prematurely:
+          // allow AuthCallback or onAuthStateChange to exchange the code and establish the session.
+          if (!hasAuthParamsInUrl) {
+            setUser(null);
+          }
         }
       } catch (err) {
         console.error('Auth initialization error:', err);
       } finally {
         if (isMounted) {
-          setIsAuthLoading(false);
+          // If auth params are present, keep isAuthLoading true until AuthCallback / onAuthStateChange finishes
+          if (!hasAuthParamsInUrl) {
+            setIsAuthLoading(false);
+          } else {
+            // Safety timeout: ensure loading spinner never hangs indefinitely if auth redirect stalls
+            setTimeout(() => {
+              if (isMounted) setIsAuthLoading(false);
+            }, 4000);
+          }
         }
       }
     };
@@ -606,12 +613,24 @@ export function AppProvider({ children }: { children: ReactNode }) {
       return { error: 'Supabase is not configured. Please check your environment variables.' };
     }
 
+    const cleanEmail = email.trim().toLowerCase();
+
     const { data, error } = await supabase.auth.signInWithPassword({
-      email,
+      email: cleanEmail,
       password,
     });
 
     if (error) {
+      const msg = (error.message || '').toLowerCase();
+      if (msg.includes('email not confirmed') || (error as any).code === 'email_not_confirmed') {
+        return { 
+          error: 'Your email address has not been confirmed yet. Please check your email inbox (and spam folder) for the verification link.',
+          isEmailUnconfirmed: true 
+        };
+      }
+      if (msg.includes('invalid login credentials') || msg.includes('invalid credentials')) {
+        return { error: 'Invalid email or password. Please verify your credentials and try again.' };
+      }
       return { error: error.message };
     }
 
@@ -637,49 +656,96 @@ export function AppProvider({ children }: { children: ReactNode }) {
       return { error: 'Supabase is not configured. Please check your environment variables.' };
     }
 
+    const cleanEmail = email.trim().toLowerCase();
+
     const { data, error } = await supabase.auth.signUp({
-      email,
+      email: cleanEmail,
       password,
       options: {
         data: {
-          full_name: fullName || 'Citizen',
+          full_name: fullName?.trim() || 'Citizen',
         },
       },
     });
 
     if (error) {
+      const msg = (error.message || '').toLowerCase();
+      if (msg.includes('user already registered') || msg.includes('already exists') || msg.includes('unique constraint')) {
+        return { error: 'An account with this email address already exists. Please sign in instead.' };
+      }
       return { error: error.message };
+    }
+
+    // Check if account already existed (Supabase returns fake user with empty identities when email confirmation is enabled to prevent enumeration)
+    if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+      return {
+        error: 'An account with this email address already exists. Please sign in instead.',
+      };
+    }
+
+    if (data.user && data.session) {
+      // Immediately create the initial profile in public.profiles with is_registered = false
+      try {
+        await supabase.from('profiles').upsert({
+          id: data.user.id,
+          email: cleanEmail,
+          full_name: fullName?.trim() || 'Citizen',
+          is_registered: false,
+          state: 'Uttar Pradesh',
+          language: 'English',
+          categories: [],
+          notify_in_app: true,
+          notify_email: true,
+          updated_at: new Date().toISOString(),
+        });
+      } catch (profileErr) {
+        console.error('Initial profile creation error in Supabase:', profileErr);
+      }
+
+      const userSession = await fetchProfileForUser(
+        data.user.id, 
+        data.user.email, 
+        data.user.phone, 
+        { full_name: fullName?.trim() }
+      );
+      setUser(userSession);
+      return { session: data.session, needsEmailConfirmation: false, registered: false };
     }
 
     if (data.user && !data.session) {
       return {
         needsEmailConfirmation: true,
-        message: 'Account created! Please check your email inbox to confirm your account before signing in.',
+        message: 'Account created! Please disable "Confirm email" in your Supabase Dashboard (Authentication > Providers > Email) for immediate sign-in.',
       };
-    }
-
-    if (data.user && data.session) {
-      const userSession = await fetchProfileForUser(
-        data.user.id, 
-        data.user.email, 
-        data.user.phone, 
-        { full_name: fullName }
-      );
-      setUser(userSession);
-      return { session: data.session, needsEmailConfirmation: false, registered: userSession?.registered ?? false };
     }
 
     return { session: data.session };
   }, [fetchProfileForUser]);
 
+  const resendConfirmationEmail = useCallback(async (email: string) => {
+    if (!isSupabaseConfigured()) {
+      return { error: 'Supabase is not configured.' };
+    }
+    const cleanEmail = email.trim().toLowerCase();
+    const { error } = await supabase.auth.resend({
+      type: 'signup',
+      email: cleanEmail,
+    });
+    if (error) {
+      return { error: error.message };
+    }
+    return { success: true };
+  }, []);
+
   const signInWithGoogle = useCallback(async () => {
     if (!isSupabaseConfigured()) {
       return { error: 'Supabase is not configured. Please check your environment variables.' };
     }
+    const redirectUrl = `${window.location.origin}/`;
     const { error } = await supabase.auth.signInWithOAuth({
       provider: 'google',
       options: {
-        redirectTo: `${window.location.origin}/#/auth/callback`,
+        redirectTo: redirectUrl,
         queryParams: {
           prompt: 'select_account',
           access_type: 'offline',
@@ -720,11 +786,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const registerUser = useCallback(async (data: RegisterData): Promise<UserSession> => {
     const current = user || getUser();
-    const userId = current?.id;
+    let activeUserId = current?.id;
+    if (!activeUserId && isSupabaseConfigured()) {
+      const { data: sessionData } = await supabase.auth.getSession();
+      activeUserId = sessionData?.session?.user?.id;
+    }
 
     const registered: UserSession = {
       ...(current || {}),
-      id: userId,
+      id: activeUserId,
       name: data.name.trim(),
       email: data.email || current?.email,
       phone: data.phone || current?.phone,
@@ -740,9 +810,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
     };
 
     // 1. Update public.profiles in Supabase
-    if (isSupabaseConfigured() && userId) {
+    if (isSupabaseConfigured() && activeUserId) {
       const dbPayload: Record<string, any> = {
-        id: userId,
+        id: activeUserId,
         full_name: data.name.trim(),
         email: data.email || current?.email || null,
         phone: data.phone || current?.phone || null,
@@ -890,9 +960,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
         resolvedTheme,
         setTheme,
         toggleTheme,
+        setUser,
         signInWithGoogle,
         signInWithEmail,
         signUpWithEmail,
+        resendConfirmationEmail,
+        fetchProfileForUser,
         resetPassword,
         updateUserPassword,
         signInAsAsha,

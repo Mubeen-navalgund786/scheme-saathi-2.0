@@ -1,6 +1,6 @@
 import React from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Bookmark, ArrowRight, Trash2 } from 'lucide-react';
+import { Bookmark, ArrowLeft, ArrowRight, Trash2 } from 'lucide-react';
 import { Navbar } from '../components/Navbar';
 import { SchemeCard } from '../components/SchemeCard';
 import { MOCK_SCHEMES } from '../data/schemes';
@@ -32,6 +32,16 @@ export const SavedPage: React.FC = () => {
           <p className="text-xs sm:text-sm text-[var(--color-muted)] mt-1">
             {t.savedSchemesSubtitle || "Review schemes you've saved to keep track of deadlines, documents, and application portals."}
           </p>
+          <div className="mt-4">
+            <button
+              type="button"
+              onClick={() => navigate('/chat')}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface)] hover:bg-[var(--color-surface-subtle)] text-[var(--color-text)] font-semibold text-sm transition-colors cursor-pointer"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              <span>{t.back || 'Back'}</span>
+            </button>
+          </div>
         </div>
 
         {savedSchemes.length === 0 ? (

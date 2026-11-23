@@ -59,13 +59,7 @@ export type SupportedLanguage =
   | 'Kannada'
   | 'Hindi'
   | 'Tamil'
-  | 'Telugu'
-  | 'Malayalam'
   | 'Marathi'
-  | 'Bengali'
-  | 'Gujarati'
-  | 'Punjabi'
-  | 'Odia'
   | 'Urdu';
 
 export interface UserProfile {

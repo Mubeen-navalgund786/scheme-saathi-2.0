@@ -11,14 +11,8 @@ export const LANGUAGE_OPTIONS: LanguageOption[] = [
   { code: 'English', name: 'English', nativeName: 'English', label: 'English' },
   { code: 'Kannada', name: 'Kannada', nativeName: 'ಕನ್ನಡ', label: 'ಕನ್ನಡ (Kannada)' },
   { code: 'Hindi', name: 'Hindi', nativeName: 'हिन्दी', label: 'हिन्दी (Hindi)' },
-  { code: 'Tamil', name: 'Tamil', nativeName: 'தமிழ்', label: 'தமிழ் (Tamil)' },
-  { code: 'Telugu', name: 'Telugu', nativeName: 'తెలుగు', label: 'తెలుగు (Telugu)' },
-  { code: 'Malayalam', name: 'Malayalam', nativeName: 'മലയാളം', label: 'മലയാളം (Malayalam)' },
   { code: 'Marathi', name: 'Marathi', nativeName: 'मराठी', label: 'मराठी (Marathi)' },
-  { code: 'Bengali', name: 'Bengali', nativeName: 'বাংলা', label: 'বাংলা (Bengali)' },
-  { code: 'Gujarati', name: 'Gujarati', nativeName: 'ગુજરાતી', label: 'ગુજરાતી (Gujarati)' },
-  { code: 'Punjabi', name: 'Punjabi', nativeName: 'ਪੰਜਾਬੀ', label: 'ਪੰਜਾਬੀ (Punjabi)' },
-  { code: 'Odia', name: 'Odia', nativeName: 'ଓଡ଼ିଆ', label: 'ଓଡ଼ିଆ (Odia)' },
+  { code: 'Tamil', name: 'Tamil', nativeName: 'தமிழ்', label: 'தமிழ் (Tamil)' },
   { code: 'Urdu', name: 'Urdu', nativeName: 'اردو', label: 'اردو (Urdu)' },
 ];
 

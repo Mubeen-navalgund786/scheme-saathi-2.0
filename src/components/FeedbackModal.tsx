@@ -60,7 +60,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
         <button
           type="button"
           onClick={onClose}
-          className="absolute top-4 right-4 p-2 text-[var(--color-muted)] hover:text-[var(--color-text)] rounded-lg hover:bg-[var(--color-surface-subtle)]"
+          className="absolute top-4 right-4 rtl:right-auto rtl:left-4 p-2 text-[var(--color-muted)] hover:text-[var(--color-text)] rounded-lg hover:bg-[var(--color-surface-subtle)]"
           aria-label="Close dialog"
         >
           <X className="w-4 h-4" />

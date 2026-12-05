@@ -11,7 +11,7 @@ import { getLocalizedCategory } from '../lib/schemeTranslations';
 export const LibraryPage: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { isSchemeSaved, toggleSaveScheme, t, language } = useApp();
+  const { isSchemeSaved, toggleSaveScheme, t, language, schemes, isSchemesLoading } = useApp();
 
   const handleBack = () => {
     if (window.history.length > 1) {
@@ -44,7 +44,9 @@ export const LibraryPage: React.FC = () => {
     'Seniors',
   ];
 
-  const filteredSchemes = MOCK_SCHEMES.filter((scheme) => {
+  const activeSchemes = schemes && schemes.length > 0 ? schemes : MOCK_SCHEMES;
+
+  const filteredSchemes = activeSchemes.filter((scheme) => {
     // Category filter
     if (selectedCategory !== 'All') {
       if (selectedCategory === 'Women') {

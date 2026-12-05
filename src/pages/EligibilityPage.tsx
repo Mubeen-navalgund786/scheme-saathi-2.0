@@ -18,7 +18,7 @@ import { useApp } from '../context/AppContext';
 
 export const EligibilityPage: React.FC = () => {
   const navigate = useNavigate();
-  const { user, updateProfile, t } = useApp();
+  const { user, updateProfile, t, schemes } = useApp();
 
   const [currentStep, setCurrentStep] = useState(1);
   const totalSteps = 6;
@@ -67,7 +67,7 @@ export const EligibilityPage: React.FC = () => {
         categories,
       };
 
-      const computedResults = evaluateEligibility(answers);
+      const computedResults = evaluateEligibility(answers, schemes);
       setResults(computedResults);
 
       // Save to profile

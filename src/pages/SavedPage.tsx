@@ -8,9 +8,10 @@ import { useApp } from '../context/AppContext';
 
 export const SavedPage: React.FC = () => {
   const navigate = useNavigate();
-  const { savedSchemeIds, toggleSaveScheme, t } = useApp();
+  const { savedSchemeIds, toggleSaveScheme, t, schemes } = useApp();
 
-  const savedSchemes = MOCK_SCHEMES.filter((scheme) =>
+  const activeSchemes = schemes && schemes.length > 0 ? schemes : MOCK_SCHEMES;
+  const savedSchemes = activeSchemes.filter((scheme) =>
     savedSchemeIds.includes(scheme.id)
   );
 

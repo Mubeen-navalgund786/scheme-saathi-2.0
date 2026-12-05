@@ -7,6 +7,7 @@ import {
   NotificationSettings, 
   SupportedLanguage,
   Scheme,
+  CitizenService,
   FeedbackData
 } from '../types';
 import { Storage } from '../lib/storage';
@@ -19,6 +20,9 @@ import {
 } from '../lib/session';
 import { supabase, isSupabaseConfigured } from '../lib/supabase';
 import { TRANSLATIONS, TranslationStrings } from '../lib/translations';
+import { fetchPublishedSchemes } from '../lib/schemes';
+import { MOCK_SCHEMES } from '../data/schemes';
+import { fetchPublishedCitizenServices, FALLBACK_CITIZEN_SERVICES } from '../lib/citizenServices';
 
 interface ToastState {
   message: string;
@@ -66,6 +70,20 @@ interface AppContextType {
   updateProfile: (updates: Partial<UserSession>) => Promise<void>;
   signOut: () => Promise<void>;
   deleteAccount: () => Promise<void>;
+
+  // Schemes Database State
+  schemes: Scheme[];
+  isSchemesLoading: boolean;
+  schemesSource: 'supabase' | 'fallback';
+  schemesError: string | null;
+  refreshSchemes: () => Promise<void>;
+
+  // Citizen Services Database State
+  citizenServices: CitizenService[];
+  isCitizenServicesLoading: boolean;
+  citizenServicesSource: 'supabase' | 'fallback';
+  citizenServicesError: string | null;
+  refreshCitizenServices: () => Promise<void>;
 
   // Saved Schemes
   savedSchemeIds: string[];
@@ -147,6 +165,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const saved = Storage.getLanguage();
     return saved;
   });
+
+  // Manage text direction (RTL for Urdu, LTR for others) and lang attribute
+  useEffect(() => {
+    const root = document.documentElement;
+    if (language === 'Urdu') {
+      root.dir = 'rtl';
+      root.lang = 'ur';
+    } else {
+      root.dir = 'ltr';
+      root.lang = language === 'Hindi' ? 'hi' : language === 'Kannada' ? 'kn' : language === 'Marathi' ? 'mr' : language === 'Tamil' ? 'ta' : 'en';
+    }
+  }, [language]);
 
   const fetchProfileForUser = useCallback(async (userId: string, userEmail?: string, userPhone?: string, userMetadata?: any): Promise<UserSession | null> => {
     if (!isSupabaseConfigured()) {
@@ -319,6 +349,72 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const t = TRANSLATIONS[language] || TRANSLATIONS.English;
+
+  // Schemes Database Integration
+  const [schemes, setSchemes] = useState<Scheme[]>(() => MOCK_SCHEMES);
+  const [isSchemesLoading, setIsSchemesLoading] = useState<boolean>(true);
+  const [schemesSource, setSchemesSource] = useState<'supabase' | 'fallback'>('fallback');
+  const [schemesError, setSchemesError] = useState<string | null>(null);
+
+  const refreshSchemes = useCallback(async () => {
+    setIsSchemesLoading(true);
+    try {
+      const result = await fetchPublishedSchemes();
+      if (result.schemes && result.schemes.length > 0) {
+        setSchemes(result.schemes);
+        setSchemesSource('supabase');
+        setSchemesError(null);
+      } else {
+        setSchemes(MOCK_SCHEMES);
+        setSchemesSource('fallback');
+        setSchemesError(result.error);
+      }
+    } catch (err: any) {
+      console.warn('[AppContext] Failed to refresh schemes from database, using fallback:', err);
+      setSchemes(MOCK_SCHEMES);
+      setSchemesSource('fallback');
+      setSchemesError(err?.message || 'Failed to load schemes from Supabase');
+    } finally {
+      setIsSchemesLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshSchemes();
+  }, [refreshSchemes]);
+
+  // Citizen Services Database Integration
+  const [citizenServices, setCitizenServices] = useState<CitizenService[]>(() => FALLBACK_CITIZEN_SERVICES);
+  const [isCitizenServicesLoading, setIsCitizenServicesLoading] = useState<boolean>(true);
+  const [citizenServicesSource, setCitizenServicesSource] = useState<'supabase' | 'fallback'>('fallback');
+  const [citizenServicesError, setCitizenServicesError] = useState<string | null>(null);
+
+  const refreshCitizenServices = useCallback(async () => {
+    setIsCitizenServicesLoading(true);
+    try {
+      const result = await fetchPublishedCitizenServices();
+      if (result.services && result.services.length > 0) {
+        setCitizenServices(result.services);
+        setCitizenServicesSource('supabase');
+        setCitizenServicesError(null);
+      } else {
+        setCitizenServices(FALLBACK_CITIZEN_SERVICES);
+        setCitizenServicesSource('fallback');
+        setCitizenServicesError(result.error);
+      }
+    } catch (err: any) {
+      console.warn('[AppContext] Failed to refresh citizen services from database, using fallback:', err);
+      setCitizenServices(FALLBACK_CITIZEN_SERVICES);
+      setCitizenServicesSource('fallback');
+      setCitizenServicesError(err?.message || 'Failed to load citizen services from Supabase');
+    } finally {
+      setIsCitizenServicesLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshCitizenServices();
+  }, [refreshCitizenServices]);
 
   // Saved Schemes
   const [savedSchemeIds, setSavedSchemeIds] = useState<string[]>(() => Storage.getSavedSchemes());
@@ -973,6 +1069,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
         updateProfile,
         signOut,
         deleteAccount,
+        schemes,
+        isSchemesLoading,
+        schemesSource,
+        schemesError,
+        refreshSchemes,
+        citizenServices,
+        isCitizenServicesLoading,
+        citizenServicesSource,
+        citizenServicesError,
+        refreshCitizenServices,
         savedSchemeIds,
         toggleSaveScheme,
         isSchemeSaved,

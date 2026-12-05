@@ -147,13 +147,7 @@ export const Storage = {
       'Kannada',
       'Hindi',
       'Tamil',
-      'Telugu',
-      'Malayalam',
       'Marathi',
-      'Bengali',
-      'Gujarati',
-      'Punjabi',
-      'Odia',
       'Urdu',
     ];
     if (lang && validLanguages.includes(lang as SupportedLanguage)) {

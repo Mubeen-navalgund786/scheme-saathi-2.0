@@ -1,9 +1,11 @@
-import { Scheme, UserProfile, ChatMessage, SupportedLanguage } from '../types';
+import { Scheme, UserProfile, ChatMessage, SupportedLanguage, CitizenService } from '../types';
 import { MOCK_SCHEMES } from '../data/schemes';
+import { FALLBACK_CITIZEN_SERVICES, findCitizenServiceInText, resolveActiveServiceFromHistory } from './citizenServices';
 
 export interface BotResponseResult {
   text: string;
   schemes?: Scheme[];
+  services?: CitizenService[];
   actionButton?: {
     label: string;
     route: string;
@@ -11,6 +13,7 @@ export interface BotResponseResult {
   isSafetyWarning?: boolean;
   intent?: string;
   targetSchemeId?: string;
+  targetServiceId?: string;
   language?: SupportedLanguage;
 }
 
@@ -26,6 +29,20 @@ function normalize(text: string): string {
 }
 
 /**
+ * Checks whether `normText` contains `normTerm` as a whole word/phrase
+ * (prevents short aliases like "ssp" or "nsp" from matching substrings like "passport").
+ */
+function containsWholeTerm(normText: string, normTerm: string): boolean {
+  if (!normTerm) return false;
+  if (/^[a-z0-9\s-]+$/i.test(normTerm)) {
+    const paddedText = ` ${normText} `;
+    const paddedTerm = ` ${normTerm} `;
+    return paddedText.includes(paddedTerm);
+  }
+  return normText.includes(normTerm);
+}
+
+/**
  * Searches for a scheme matching the query by ID, name, shortName, or aliases in any script.
  */
 export function findSchemeInText(query: string, schemes: Scheme[] = MOCK_SCHEMES): Scheme | null {
@@ -34,7 +51,7 @@ export function findSchemeInText(query: string, schemes: Scheme[] = MOCK_SCHEMES
 
   // 1. Direct match on ID
   for (const s of schemes) {
-    if (norm === s.id || norm.includes(s.id)) {
+    if (norm === s.id || containsWholeTerm(norm, s.id)) {
       return s;
     }
   }
@@ -47,14 +64,14 @@ export function findSchemeInText(query: string, schemes: Scheme[] = MOCK_SCHEMES
 
     // Check scheme name
     const normName = normalize(s.name);
-    if (norm.includes(normName)) {
+    if (containsWholeTerm(norm, normName)) {
       bestScore = Math.max(bestScore, normName.length + 20);
     }
 
     // Check shortName
     if (s.shortName) {
       const normShort = normalize(s.shortName);
-      if (norm.includes(normShort)) {
+      if (containsWholeTerm(norm, normShort)) {
         bestScore = Math.max(bestScore, normShort.length + 15);
       }
     }
@@ -63,7 +80,7 @@ export function findSchemeInText(query: string, schemes: Scheme[] = MOCK_SCHEMES
     if (s.aliases) {
       for (const alias of s.aliases) {
         const normAlias = normalize(alias);
-        if (norm.includes(normAlias)) {
+        if (containsWholeTerm(norm, normAlias)) {
           bestScore = Math.max(bestScore, normAlias.length + 12);
         }
       }
@@ -134,9 +151,12 @@ export function resolveActiveSchemeFromHistory(
       if (found) return found;
     }
 
-    const textScheme = findSchemeInText(msg.text, schemes);
-    if (textScheme) {
-      return textScheme;
+    // Only inspect raw message text for user turns to prevent bot template responses from hijacking scheme resolution
+    if (msg.role === 'user') {
+      const textScheme = findSchemeInText(msg.text, schemes);
+      if (textScheme) {
+        return textScheme;
+      }
     }
   }
 
@@ -174,6 +194,11 @@ function detectCategoryInQuery(query: string): string | null {
     norm.includes('college') ||
     norm.includes('school') ||
     norm.includes('education') ||
+    norm.includes('engineering') ||
+    norm.includes('btech') ||
+    norm.includes('b tech') ||
+    norm.includes('post matric') ||
+    norm.includes('pre matric') ||
     norm.includes('ವಿದ್ಯಾರ್ಥಿ') ||
     norm.includes('ಶಿಕ್ಷಣ') ||
     norm.includes('ವಿದ್ಯಾರ್ಥಿವೇತನ') ||
@@ -286,7 +311,9 @@ export function generateLocalReply(
   userQuery: string,
   userProfile?: UserProfile | null,
   conversationHistory?: ChatMessage[],
-  language: SupportedLanguage = 'English'
+  language: SupportedLanguage = 'English',
+  schemes: Scheme[] = MOCK_SCHEMES,
+  citizenServices: CitizenService[] = FALLBACK_CITIZEN_SERVICES
 ): BotResponseResult {
   const raw = userQuery.trim();
   const norm = normalize(raw);
@@ -329,52 +356,428 @@ export function generateLocalReply(
   }
 
   // =========================================================================
-  // 2. CONTEXT & SCHEME RESOLUTION
+  // 2. CONTEXT, SCHEME & CITIZEN SERVICE RESOLUTION
   // =========================================================================
-  const directScheme = findSchemeInText(raw);
-  const multipleSchemes = findMultipleSchemesInText(raw);
-  const historyScheme = resolveActiveSchemeFromHistory(conversationHistory);
+  const directScheme = findSchemeInText(raw, schemes);
+  const multipleSchemes = findMultipleSchemesInText(raw, schemes);
+  const directService = findCitizenServiceInText(raw, citizenServices, userProfile?.state);
+
+  const historyScheme = resolveActiveSchemeFromHistory(conversationHistory, schemes);
+  const historyService = resolveActiveServiceFromHistory(conversationHistory, citizenServices);
+
+  // Detect category, discovery/multi-result intent, explicit state, custom formatting,
+  // and problem/grievance queries upfront so old history never hijacks new topics.
+  const detectedCategory = detectCategoryInQuery(raw);
+
+  const requestedCountMatch = norm.match(/\b(?:at least|top|give me|list|find|show)?\s*(\d{1,2})\s+(?:government\s+|govt\s+)?(?:schemes?|yojanas?|scholarships?|benefits?|services?|options?)\b/);
+  const requestedCount = requestedCountMatch ? parseInt(requestedCountMatch[1], 10) : 0;
+
+  const isOtherSchemesRequest =
+    norm.includes('other scheme') ||
+    norm.includes('more scheme') ||
+    norm.includes('another scheme') ||
+    norm.includes('different scheme') ||
+    norm.includes('alternative') ||
+    norm.includes('schemes are available') ||
+    norm.includes('schemes available') ||
+    norm.includes('schemes for') ||
+    norm.includes('schemes in ') ||
+    norm.includes('benefits are available') ||
+    norm.includes('scholarships for') ||
+    norm.includes('scholarships available') ||
+    norm.includes('list ') ||
+    norm.includes('all housing') ||
+    norm.includes('all schemes') ||
+    norm.includes('what government schemes') ||
+    norm.includes('what schemes') ||
+    norm.includes('ಬೇರೆ ಯೋಜನೆ') ||
+    norm.includes('ಇತರ ಯೋಜನೆ') ||
+    norm.includes('ಯೋಜನೆಗಳು') ||
+    norm.includes('अन्य योजना') ||
+    norm.includes('और योजना') ||
+    norm.includes('योजनाएं') ||
+    norm.includes('மற்ற திட்டங்கள்') ||
+    norm.includes('ఇతర పథకాలు');
+
+  const hasCustomFormatInstruction =
+    norm.includes('only list') ||
+    norm.includes('only their names') ||
+    norm.includes('names and benefits') ||
+    norm.includes('in simple language') ||
+    norm.includes('explain simply') ||
+    norm.includes('short answer') ||
+    norm.includes('briefly') ||
+    norm.includes('dont give unnecessary') ||
+    norm.includes("don't give unnecessary") ||
+    norm.includes('without extra');
+
+  const isProblemOrGrievanceQuery =
+    norm.includes('rejected') ||
+    norm.includes('pending') ||
+    norm.includes('failed payment') ||
+    norm.includes('payment failed') ||
+    norm.includes('grievance') ||
+    norm.includes('complaint') ||
+    norm.includes('correction') ||
+    norm.includes('not received');
+
+  const explicitStateMatch = /\b(karnataka|maharashtra|tamil nadu|kerala|andhra pradesh|telangana|delhi|uttar pradesh|madhya pradesh|bihar|rajasthan|gujarat|west bengal|odisha|punjab|haryana|assam|jharkhand|chhattisgarh|uttarakhand|himachal pradesh|goa|tripura|manipur|meghalaya|mizoram|nagaland|arunachal pradesh|sikkim)\b/i.test(norm);
+
+  const isNewTopicDiscovery =
+    !directScheme &&
+    !directService &&
+    (Boolean(detectedCategory) || isOtherSchemesRequest || requestedCount > 0 || explicitStateMatch);
+
+  let lastEntityInHistory: 'service' | 'scheme' | null = null;
+  if (conversationHistory && conversationHistory.length > 0) {
+    for (let i = conversationHistory.length - 1; i >= 0; i--) {
+      const msg = conversationHistory[i];
+      if (msg.targetServiceId || (msg.services && msg.services.length > 0) || (msg.serviceIds && msg.serviceIds.length > 0)) {
+        lastEntityInHistory = 'service';
+        break;
+      }
+      if (msg.targetSchemeId || (msg.schemes && msg.schemes.length > 0) || (msg.schemeIds && msg.schemeIds.length > 0)) {
+        lastEntityInHistory = 'scheme';
+        break;
+      }
+    }
+  }
 
   const isFollowUpPattern =
     !directScheme &&
+    !directService &&
+    !isNewTopicDiscovery &&
     (norm.includes('this scheme') ||
       norm.includes('the scheme') ||
+      norm.includes('this service') ||
+      norm.includes('the service') ||
       norm.includes('its') ||
       norm.includes('it') ||
       norm.includes('for this') ||
       norm.includes('of this') ||
-      norm.includes('ಈ ಯೋಜನೆ') ||
-      norm.includes('ಇದರ') ||
-      norm.includes('ಇದಕ್ಕೆ') ||
-      norm.includes('इस योजना') ||
-      norm.includes('इसके') ||
-      norm.includes('इसके लिए') ||
-      norm.includes('இந்த திட்ட') ||
-      norm.includes('దీనికి') ||
       norm.startsWith('who is eligible') ||
       norm.startsWith('what are its') ||
       norm.startsWith('what documents') ||
       norm.startsWith('how can i') ||
       norm.startsWith('give me the') ||
       norm.startsWith('am i eligible') ||
+      norm.startsWith('track') ||
+      norm.includes('status') ||
+      norm.includes('fee') ||
+      norm.includes('turnaround') ||
+      norm.includes('days') ||
+      norm.includes('ಈ ಯೋಜನೆ') ||
+      norm.includes('ಈ ಸೇವೆ') ||
+      norm.includes('ಇದರ') ||
+      norm.includes('ಇದಕ್ಕೆ') ||
+      norm.includes('इस योजना') ||
+      norm.includes('यह सेवा') ||
+      norm.includes('इसके') ||
+      norm.includes('इसके लिए') ||
+      norm.includes('இந்த திட்ட') ||
+      norm.includes('దీనికి') ||
       norm.includes('ಯಾರು ಅರ್ಹರು') ||
       norm.includes('ಪ್ರಯೋಜನಗಳೇನು') ||
       norm.includes('ಯಾವ ದಾಖಲೆ') ||
       norm.includes('ಅರ್ಜಿ ಸಲ್ಲಿಸುವುದು ಹೇಗೆ') ||
       norm.includes('ಲಿಂಕ್ ನೀಡಿ') ||
+      norm.includes('ಶುಲ್ಕ') ||
+      norm.includes('ಸ್ಥಿತಿ') ||
+      norm.includes('ದಿನಗಳು') ||
       norm.includes('ನಾನು ಅರ್ಹನೇ') ||
       norm.includes('कौन पात्र है') ||
       norm.includes('लाभ क्या हैं') ||
       norm.includes('दस्तावेज क्या हैं') ||
       norm.includes('आवेदन कैसे करें') ||
+      norm.includes('शुल्क') ||
+      norm.includes('स्थिति') ||
+      norm.includes('दिन') ||
       norm.includes('लिंक दें') ||
       norm.includes('क्या मैं पात्र हूँ'));
 
-  const activeScheme: Scheme | null = directScheme || (isFollowUpPattern ? historyScheme : directScheme || historyScheme);
+  const isDirectServiceQuery = Boolean(directService && !directScheme);
+  const isDirectSchemeQuery = Boolean(directScheme && !directService);
+
+  let activeService: CitizenService | null = null;
+  let activeScheme: Scheme | null = null;
+
+  if (isDirectServiceQuery) {
+    // Explicit new service topic: clear scheme context
+    activeService = directService;
+    activeScheme = null;
+  } else if (isDirectSchemeQuery) {
+    // Explicit new scheme topic: clear service context
+    activeScheme = directScheme;
+    activeService = null;
+  } else if (directService && directScheme) {
+    activeService = directService;
+    activeScheme = directScheme;
+  } else if (isNewTopicDiscovery) {
+    // Explicit category, state, or multi-result discovery: do NOT let old scheme/service hijack
+    activeScheme = null;
+    activeService = null;
+  } else if (isFollowUpPattern) {
+    if (lastEntityInHistory === 'service' && historyService) {
+      activeService = historyService;
+      activeScheme = null;
+    } else if (lastEntityInHistory === 'scheme' && historyScheme) {
+      activeScheme = historyScheme;
+      activeService = null;
+    } else {
+      activeService = historyService;
+      activeScheme = historyScheme;
+    }
+  } else {
+    // General query without explicit scheme/service/category:
+    // Only inherit history context if it's a short/ambiguous follow-up, not a brand new topic
+    if (lastEntityInHistory === 'service') {
+      activeService = historyService;
+      activeScheme = null;
+    } else if (lastEntityInHistory === 'scheme') {
+      activeScheme = historyScheme;
+      activeService = null;
+    } else {
+      activeScheme = null;
+      activeService = null;
+    }
+  }
 
   // =========================================================================
-  // 3. INTENT DETECTION (Cross-lingual)
+  // 3. CITIZEN SERVICE INTENT DETECTION & ROUTING (Phase 2)
+  // If activeService is identified, service queries take precedence over schemes
   // =========================================================================
+  if (activeService && (directService || lastEntityInHistory === 'service' || isFollowUpPattern)) {
+    // A. Tracking Intent
+    const isTrackingRequest =
+      norm.includes('track') ||
+      norm.includes('status') ||
+      norm.includes('check status') ||
+      norm.includes('application status') ||
+      norm.includes('ಸ್ಥಿತಿ') ||
+      norm.includes('ಟ್ರ್ಯಾಕ್') ||
+      norm.includes('ಅರ್ಜಿ ಸ್ಥಿತಿ') ||
+      norm.includes('स्थिति') ||
+      norm.includes('ट्रैक') ||
+      norm.includes('நிலை') ||
+      norm.includes('పరిస్థితి');
+
+    if (isTrackingRequest) {
+      return formatServiceTrackingResponse(activeService, language);
+    }
+
+    // B. Fees & Processing Turnaround Intent
+    const isFeesOrTurnaroundRequest =
+      norm.includes('fee') ||
+      norm.includes('fees') ||
+      norm.includes('cost') ||
+      norm.includes('charge') ||
+      norm.includes('price') ||
+      norm.includes('turnaround') ||
+      norm.includes('how many days') ||
+      norm.includes('duration') ||
+      norm.includes('time') ||
+      norm.includes('ಶುಲ್ಕ') ||
+      norm.includes('ವೆಚ್ಚ') ||
+      norm.includes('ಎಷ್ಟು ದಿನ') ||
+      norm.includes('ಸಮಯ') ||
+      norm.includes('शुल्क') ||
+      norm.includes('लागत') ||
+      norm.includes('कितने दिन') ||
+      norm.includes('समय') ||
+      norm.includes('கட்டணம்') ||
+      norm.includes('రోజులు');
+
+    if (isFeesOrTurnaroundRequest) {
+      return formatServiceFeesResponse(activeService, language);
+    }
+
+    // C. Documents Intent for Service
+    const isServiceDocsRequest =
+      norm.includes('document') ||
+      norm.includes('documents') ||
+      norm.includes('paper') ||
+      norm.includes('proof') ||
+      norm.includes('ದಾಖಲೆ') ||
+      norm.includes('ದಾಖಲೆಗಳು') ||
+      norm.includes('ದಸ್ತಾವೇಜು') ||
+      norm.includes('दस्तावेज') ||
+      norm.includes('कागजात') ||
+      norm.includes('ஆவணம்') ||
+      norm.includes('పత్రాలు');
+
+    if (isServiceDocsRequest) {
+      return formatServiceDocumentsResponse(activeService, language);
+    }
+
+    // D. Official Portal Link Intent for Service
+    const isServiceLinkRequest =
+      norm.includes('link') ||
+      norm.includes('website') ||
+      norm.includes('url') ||
+      norm.includes('portal') ||
+      norm.includes('official') ||
+      norm.includes('ಲಿಂಕ್') ||
+      norm.includes('ವೆಬ್‌ಸೈಟ್') ||
+      norm.includes('ಪೋರ್ಟಲ್') ||
+      norm.includes('ಆಧಿಕೃತ') ||
+      norm.includes('लिंक') ||
+      norm.includes('वेबसाइट') ||
+      norm.includes('पोर्टल');
+
+    if (isServiceLinkRequest) {
+      return formatServiceOfficialLinkResponse(activeService, language);
+    }
+
+    // E. How to Apply / Procedure Intent for Service
+    const isServiceApplyRequest =
+      norm.includes('how to apply') ||
+      norm.includes('how can i apply') ||
+      norm.includes('apply') ||
+      norm.includes('process') ||
+      norm.includes('steps') ||
+      norm.includes('procedure') ||
+      norm.includes('online') ||
+      norm.includes('offline') ||
+      norm.includes('ಅರ್ಜಿ ಸಲ್ಲಿಸುವುದು ಹೇಗೆ') ||
+      norm.includes('ಅರ್ಜಿ ಪ್ರಕ್ರಿಯೆ') ||
+      norm.includes('ವಿಧಾನ') ||
+      norm.includes('आवेदन कैसे करें') ||
+      norm.includes('आवेदन प्रक्रिया');
+
+    if (isServiceApplyRequest) {
+      return formatServiceApplicationResponse(activeService, language);
+    }
+
+    // F. General Service Information (default for active service)
+    return formatServiceInfoResponse(activeService, language);
+  }
+
+  // =========================================================================
+  // 4. SCHEME INTENT DETECTION (Cross-lingual - Phase 1)
+  // =========================================================================
+
+  // 0. Current / Latest / Recent Announcement Bypass
+  // Queries explicitly asking for latest updates, announcements, release dates,
+  // or next-instalment schedules should NOT be answered with static data;
+  // returning FALLBACK escalates them to the Gemini + Tavily Edge Function.
+  const isCurrentSchemeInfoQuery =
+    norm.includes('latest') ||
+    norm.includes('recent') ||
+    norm.includes('recently') ||
+    norm.includes('announcement') ||
+    norm.includes('announcements') ||
+    norm.includes('announced') ||
+    norm.includes('notification') ||
+    norm.includes('notifications') ||
+    norm.includes('current update') ||
+    norm.includes('current updates') ||
+    norm.includes('current announcement') ||
+    norm.includes('current news') ||
+    norm.includes('current instalment') ||
+    norm.includes('current installment') ||
+    norm.includes('next instalment') ||
+    norm.includes('next installment') ||
+    norm.includes('next payment') ||
+    norm.includes('upcoming instalment') ||
+    norm.includes('upcoming installment') ||
+    norm.includes('released') ||
+    norm.includes('release date') ||
+    norm.includes('last date') ||
+    norm.includes('deadline') ||
+    norm.includes('due date') ||
+    norm.includes('closing date') ||
+    norm.includes('extension') ||
+    norm.includes('extended') ||
+    norm.includes('verification deadline') ||
+    norm.includes('fresh application') ||
+    norm.includes('renewal') ||
+    norm.includes('same for all categories') ||
+    /\b202[5-8][\s-]*(2[6-9])?\b/.test(norm) ||
+    norm.includes('new update') ||
+    norm.includes('updates about') ||
+    norm.includes('updates on') ||
+    norm.includes('circular') ||
+    (norm.includes('when will') &&
+      (norm.includes('instalment') ||
+        norm.includes('installment') ||
+        norm.includes('payment') ||
+        norm.includes('kist') ||
+        norm.includes('benefit'))) ||
+    norm.includes('ಇತ್ತೀಚಿನ') ||
+    norm.includes('ಹೊಸ ಪ್ರಕಟಣೆ') ||
+    norm.includes('ಪ್ರಕಟಣೆ') ||
+    norm.includes('ಅಧಿಸೂಚನೆ') ||
+    norm.includes('ಮುಂದಿನ ಕಂತು') ||
+    norm.includes('ಹೊಸ ಅಪ್ಡೇಟ್') ||
+    norm.includes('ಬಿಡುಗಡೆ') ||
+    norm.includes('नवीनतम') ||
+    norm.includes('ताजा') ||
+    norm.includes('घोषणा') ||
+    norm.includes('अधिसूचना') ||
+    norm.includes('अगली किस्त') ||
+    norm.includes('नई अपडेट') ||
+    norm.includes('ताज्या') ||
+    norm.includes('अलीकडील') ||
+    norm.includes('पुढील हप्ता') ||
+    norm.includes('नवीन अपडेट') ||
+    norm.includes('சமீபத்திய') ||
+    norm.includes('புதிய அறிவிப்பு') ||
+    norm.includes('அறிவிப்பு') ||
+    norm.includes('அடுத்த தவணை') ||
+    norm.includes('புதிய தகவல்') ||
+    norm.includes('تازہ ترین') ||
+    norm.includes('حالیہ') ||
+    norm.includes('اعلان') ||
+    norm.includes('نوٹیفکیشن') ||
+    norm.includes('اگلی قسط') ||
+    norm.includes('نئی اپڈیٹ');
+
+  if (isCurrentSchemeInfoQuery) {
+    return formatFallbackResponse(language);
+  }
+
+  // Dedicated Karnataka SSP (State Scholarship Portal) official link handler
+  // Ensures direct SSP link requests always return https://ssp.karnataka.gov.in/
+  // without ever falling back to NSP (scholarships.gov.in), while deadline/2026-27
+  // queries above still escalate to AI + Tavily.
+  const isKarnatakaSspQuery =
+    containsWholeTerm(norm, 'ssp') ||
+    norm.includes('state scholarship portal') ||
+    norm.includes('ssp.karnataka.gov.in');
+  const isSimpleLinkOnly =
+    (norm.includes('link') || norm.includes('portal') || norm.includes('website') || norm.includes('url')) &&
+    !norm.includes('apply') &&
+    !norm.includes('how to');
+  const isDirectSspLinkRequest =
+    isKarnatakaSspQuery &&
+    (norm.includes('official link') || norm.includes('link to apply') || isSimpleLinkOnly);
+
+  if (isDirectSspLinkRequest) {
+    return {
+      text: [
+        `### Official Portal Link: Karnataka State Scholarship Portal (SSP)`,
+        '',
+        `You can access the official Government of Karnataka State Scholarship Portal (SSP) directly here:`,
+        `[https://ssp.karnataka.gov.in/](https://ssp.karnataka.gov.in/) *(Source: ssp.karnataka.gov.in)*`,
+        '',
+        `Use this portal for Karnataka Pre-Matric and Post-Matric scholarships (including BE/Engineering courses) across Social Welfare, Backward Classes, Minority Welfare, Tribal Welfare, and Technical Education departments.`,
+      ].join('\n'),
+      intent: 'OFFICIAL_LINK',
+      targetSchemeId: 'karnataka-ssp',
+      language,
+    };
+  }
+
+  // Escalate custom formatting instructions, grievance/problem queries, and
+  // state-specific discovery queries (when no specific local service/scheme matched)
+  // to the Gemini + Supabase DB + Tavily Edge Function.
+  if (
+    hasCustomFormatInstruction ||
+    isProblemOrGrievanceQuery ||
+    (explicitStateMatch && !directScheme && !directService)
+  ) {
+    return formatFallbackResponse(language);
+  }
 
   // A. Scheme Comparison Intent
   const isComparison =
@@ -391,28 +794,7 @@ export function generateLocalReply(
     }
   }
 
-  // B. Official Application Link Request Intent
-  const isLinkRequest =
-    norm.includes('link') ||
-    norm.includes('website') ||
-    norm.includes('url') ||
-    norm.includes('portal') ||
-    norm.includes('ಲಿಂಕ್') ||
-    norm.includes('ವೆಬ್‌ಸೈಟ್') ||
-    norm.includes('ಪೋರ್ಟಲ್') ||
-    norm.includes('ಜಾಲತಾಣ') ||
-    norm.includes('आधिकारिक लिंक') ||
-    norm.includes('वेबसाइट') ||
-    norm.includes('पोर्टल') ||
-    norm.includes('இணைப்பு') ||
-    norm.includes('வலைத்தளம்') ||
-    norm.includes('లింక్');
-
-  if (isLinkRequest && activeScheme) {
-    return formatOfficialLinkResponse(activeScheme, language);
-  }
-
-  // C. Required Documents Request Intent
+  // B. Multi-intent / Combined Request Handling (e.g. "how to apply and what documents are required")
   const isDocumentsRequest =
     norm.includes('document') ||
     norm.includes('documents') ||
@@ -429,17 +811,13 @@ export function generateLocalReply(
     norm.includes('ஆவணங்கள்') ||
     norm.includes('పత్రాలు');
 
-  if (isDocumentsRequest && activeScheme) {
-    return formatDocumentsResponse(activeScheme, language);
-  }
-
-  // D. How to Apply / Application Procedure Intent
   const isApplyRequest =
     norm.includes('how to apply') ||
     norm.includes('how can i apply') ||
     norm.includes('application process') ||
     norm.includes('procedure') ||
     norm.includes('how to register') ||
+    norm.includes('register') ||
     norm.includes('ಅರ್ಜಿ ಸಲ್ಲಿಸುವುದು ಹೇಗೆ') ||
     norm.includes('ಅರ್ಜಿ ಪ್ರಕ್ರಿಯೆ') ||
     norm.includes('ನೋಂದಣಿ ಮಾಡುವುದು ಹೇಗೆ') ||
@@ -449,8 +827,48 @@ export function generateLocalReply(
     norm.includes('விண்ணப்பிப்பது எப்படி') ||
     norm.includes('ఎలా దరఖాస్తు చేయాలి');
 
-  if (isApplyRequest && activeScheme) {
+  const isLinkRequest =
+    norm.includes('link') ||
+    norm.includes('website') ||
+    norm.includes('url') ||
+    norm.includes('portal') ||
+    norm.includes('ಲಿಂಕ್') ||
+    norm.includes('ವೆಬ್‌ಸೈಟ್') ||
+    norm.includes('ಪೋರ್ಟಲ್') ||
+    norm.includes('ಜಾಲತಾಣ') ||
+    norm.includes('आधिकारिक लिंक') ||
+    norm.includes('वेबसाइट') ||
+    norm.includes('पोर्टल') ||
+    norm.includes('இணைப்பு') ||
+    norm.includes('வலைத்தளம்') ||
+    norm.includes('లింక్');
+
+  // If user asks for both application procedure and documents, provide comprehensive answer
+  if (activeScheme && isApplyRequest && isDocumentsRequest) {
+    const applyResp = formatApplicationProcessResponse(activeScheme, language);
+    const docsResp = formatDocumentsResponse(activeScheme, language);
+    const combinedText = `${applyResp.text}\n\n---\n\n${docsResp.text}`;
+    return {
+      text: combinedText,
+      intent: 'APPLICATION_PROCESS',
+      targetSchemeId: activeScheme.id,
+      language,
+    };
+  }
+
+  // If user asks for apply procedure with official link/website, give application guide (which includes verified link and steps)
+  if (activeScheme && isApplyRequest) {
     return formatApplicationProcessResponse(activeScheme, language);
+  }
+
+  // Official Link Request Intent (when link requested specifically without full application steps)
+  if (isLinkRequest && activeScheme) {
+    return formatOfficialLinkResponse(activeScheme, language);
+  }
+
+  // Required Documents Request Intent
+  if (isDocumentsRequest && activeScheme) {
+    return formatDocumentsResponse(activeScheme, language);
   }
 
   // E. Personal Eligibility Assessment Intent ("Am I eligible...")
@@ -543,23 +961,18 @@ export function generateLocalReply(
   }
 
   // I. Recommendations by Category or "What other schemes are available..."
-  const detectedCategory = detectCategoryInQuery(raw);
-  const isOtherSchemesRequest =
-    norm.includes('other scheme') ||
-    norm.includes('more scheme') ||
-    norm.includes('schemes are available') ||
-    norm.includes('schemes for') ||
-    norm.includes('ಬೇರೆ ಯೋಜನೆ') ||
-    norm.includes('ಇತರ ಯೋಜನೆ') ||
-    norm.includes('ಯೋಜನೆಗಳು') ||
-    norm.includes('अन्य योजना') ||
-    norm.includes('और योजना') ||
-    norm.includes('योजनाएं') ||
-    norm.includes('மற்ற திட்டங்கள்') ||
-    norm.includes('ఇతర పథకాలు');
-
   if ((isOtherSchemesRequest || norm.includes('available')) && detectedCategory) {
-    return formatCategoryRecommendations(detectedCategory, activeScheme?.id, language);
+    const localCatMatches = schemes.filter(
+      (s) => s.category.toLowerCase() === detectedCategory.toLowerCase() && s.id !== activeScheme?.id
+    );
+    if ((requestedCount > 1 && localCatMatches.length < requestedCount) || localCatMatches.length <= 1) {
+      return formatFallbackResponse(language);
+    }
+    return formatCategoryRecommendations(detectedCategory, activeScheme?.id, language, schemes);
+  }
+
+  if (isOtherSchemesRequest && !detectedCategory && !directScheme && !directService) {
+    return formatFallbackResponse(language);
   }
 
   // J. General Scheme Information Intent ("Tell me about PM-KISAN", "What is PM-KISAN?", "PM-KISAN ಬಗ್ಗೆ ತಿಳಿಸಿ")
@@ -587,7 +1000,13 @@ export function generateLocalReply(
 
   // K. Category keyword without specific scheme
   if (detectedCategory) {
-    return formatCategoryRecommendations(detectedCategory, activeScheme?.id, language);
+    const localCatMatches = schemes.filter(
+      (s) => s.category.toLowerCase() === detectedCategory.toLowerCase() && s.id !== activeScheme?.id
+    );
+    if (requestedCount > 1 && localCatMatches.length < requestedCount) {
+      return formatFallbackResponse(language);
+    }
+    return formatCategoryRecommendations(detectedCategory, activeScheme?.id, language, schemes);
   }
 
   // L. Greetings
@@ -626,7 +1045,7 @@ export function generateLocalReply(
     norm === 'सभी योजनाएं' ||
     norm === 'திட்டங்கள்'
   ) {
-    return formatGenericExplore(language);
+    return formatGenericExplore(language, schemes);
   }
 
   // =========================================================================
@@ -664,9 +1083,17 @@ function formatSafetyWarning(language: SupportedLanguage): BotResponseResult {
       language,
     };
   }
-  if (language === 'Telugu') {
+  if (language === 'Marathi') {
     return {
-      text: `### ముఖ్యమైన భద్రతా హెచ్చరిక\n\nదయచేసి మీ ఆధార్ నంబర్, బ్యాంక్ ఓటీపీ (OTP), ఖాతా వివరాలు లేదా పాస్‌వర్డ్‌లను చాట్‌లో **ఎప్పుడూ పంచుకోవద్దు**.\n\nస్కీమ్ సాథీ సురక్షితమైన సమాచార పోర్టల్ మరియు ఎప్పుడూ సున్నితమైన ఆధారాలను అడగదు.`,
+      text: `### महत्त्वाचा सुरक्षा इशारा\n\nकृपया तुमचा आधार क्रमांक, बँक ओटीपी (OTP), बँक खाते तपशील किंवा पासवर्ड चॅटमध्ये **कधीही शेअर करू नका**.\n\nस्कीम साथी ही एक माहिती सेवा आहे आणि ती **संवेदनशील वैयक्तिक किंवा बँकिंग तपशील कधीही विचारत नाही**. तुमची गोपनीय माहिती नेहमी सुरक्षित ठेवा.`,
+      isSafetyWarning: true,
+      intent: 'SAFETY',
+      language,
+    };
+  }
+  if (language === 'Urdu') {
+    return {
+      text: `### اہم حفاظتی انتباہ\n\nبراہ کرم اپنا آدھار نمبر، بینک او ٹی پی (OTP)، اکاؤنٹ کی تفصیلات یا پاس ورڈ چیٹ میں **کبھی بھی شیئر نہ کریں**۔\n\nاسکیم ساتھی ایک معلوماتی پورٹل ہے اور **کبھی بھی حساس ذاتی یا بینکنگ تفصیلات نہیں مانگتا**۔ ہمیشہ اپنی خفیہ معلومات کی حفاظت کریں۔`,
       isSafetyWarning: true,
       intent: 'SAFETY',
       language,
@@ -1330,9 +1757,10 @@ function formatSchemeComparison(s1: Scheme, s2: Scheme, language: SupportedLangu
 function formatCategoryRecommendations(
   category: string,
   excludeSchemeId?: string,
-  language: SupportedLanguage = 'English'
+  language: SupportedLanguage = 'English',
+  schemes: Scheme[] = MOCK_SCHEMES
 ): BotResponseResult {
-  const allCategorySchemes = MOCK_SCHEMES.filter(
+  const allCategorySchemes = schemes.filter(
     (s) => s.category.toLowerCase() === category.toLowerCase()
   );
 
@@ -1417,7 +1845,7 @@ function formatCategoryRecommendations(
   };
 }
 
-function formatGreetingResponse(userProfile: UserProfile | null | undefined, language: SupportedLanguage): BotResponseResult {
+export function formatGreetingResponse(userProfile: UserProfile | null | undefined, language: SupportedLanguage): BotResponseResult {
   if (language === 'Kannada') {
     return {
       text: `### ನಮಸ್ಕಾರ! ಸ್ಕೀಮ್ ಸಾಥಿಗೆ ಸ್ವಾಗತ\n\nನಾನು ಭಾರತೀಯ ಸರ್ಕಾರಿ ಯೋಜನೆಗಳಿಗಾಗಿ ನಿಮ್ಮ ಅಧಿಕೃತ ಡಿಜಿಟಲ್ ಮಾರ್ಗದರ್ಶಿ.\n\nನೀವು ಈ ಕೆಳಗಿನವುಗಳನ್ನು ಕೇಳಬಹುದು:\n• **ಯೋಜನೆಗಳನ್ನು ಅನ್ವೇಷಿಸಿ** (ರೈತರು, ವಿದ್ಯಾರ್ಥಿಗಳು, ಆರೋಗ್ಯ, ವಸತಿ, ವ್ಯವಹಾರ, ಹಿರಿಯ ನಾಗರಿಕರು)\n• **ಅರ್ಹತಾ ಷರತ್ತುಗಳನ್ನು ಪರಿಶೀಲಿಸಿ**\n• **ಅಗತ್ಯ ದಾಖಲೆಗಳ ಪಟ್ಟಿ ಪಡೆಯಿರಿ**\n• **ಹಂತ-ಹಂತದ ಅರ್ಜಿ ವಿಧಾನ ಮತ್ತು ಅಧಿಕೃತ ಲಿಂಕ್‌ಗಳನ್ನು ಪಡೆಯಿರಿ**\n\nನಾನು ನಿಮಗೆ ಇಂದು ಹೇಗೆ ಸಹಾಯ ಮಾಡಲಿ?`,
@@ -1429,6 +1857,22 @@ function formatGreetingResponse(userProfile: UserProfile | null | undefined, lan
   if (language === 'Hindi') {
     return {
       text: `### नमस्ते! स्कीम साथी में आपका स्वागत है\n\nमैं भारतीय सरकारी योजनाओं के लिए आपका डिजिटल गाइड हूँ।\n\nआप मुझसे पूछ सकते हैं:\n• **श्रेणी अनुसार योजनाएं** (किसान, छात्र, स्वास्थ्य, आवास, व्यापार, वरिष्ठ नागरिक)\n• **पात्रता आवश्यकताएं**\n• **आवश्यक दस्तावेजों की सूची**\n• **चरणबद्ध आवेदन प्रक्रिया और आधिकारिक लिंक**\n\nआज मैं आपकी क्या मदद कर सकता हूँ?`,
+      intent: 'GREETING',
+      language,
+    };
+  }
+
+  if (language === 'Marathi') {
+    return {
+      text: `### नमस्ते! स्कीम साथीमध्ये आपले स्वागत आहे\n\nमी भारतीय सरकारी योजनांसाठी तुमचा अधिकृत डिजिटल मार्गदर्शक आहे.\n\nतुम्ही मला पुढील गोष्टी विचारू शकता:\n• **श्रेणीनुसार योजना शोधा** (शेतकरी, विद्यार्थी, आरोग्य, गृहनिर्माण, व्यवसाय, ज्येष्ठ नागरिक)\n• **पात्रता अटी तपासा**\n• **आवश्यक कागदपत्रांची यादी मिळवा**\n• **टप्प्याटप्प्याने अर्ज करण्याची पद्धत आणि अधिकृत लिंक्स मिळवा**\n\nआज मी तुम्हाला कशी मदत करू?`,
+      intent: 'GREETING',
+      language,
+    };
+  }
+
+  if (language === 'Urdu') {
+    return {
+      text: `### آداب! اسکیم ساتھی میں خوش آمدید\n\nمیں ہندوستانی سرکاری اسکیموں کے لیے آپ کا ڈیجیٹل گائیڈ ہوں۔\n\nآپ مجھ سے پوچھ سکتے ہیں:\n• **اقسام کے لحاظ سے اسکیمیں دریافت کریں** (کسان، طلباء، صحت، رہائش، کاروبار، معمر شہری)\n• **اہلیت کی شرائط چیک کریں**\n• **ضروری دستاویزات کی فہرست حاصل کریں**\n• **مرحلہ وار درخواست کا طریقہ اور سرکاری لنکس حاصل کریں**\n\nآج میں آپ کی کس طرح مدد کر سکتا ہوں؟`,
       intent: 'GREETING',
       language,
     };
@@ -1454,6 +1898,30 @@ function formatEligibilityCheckShortcut(language: SupportedLanguage): BotRespons
     };
   }
 
+  if (language === 'Marathi') {
+    return {
+      text: `### योजना पात्रता तपासणी\n\nआमच्या टप्प्याटप्प्याने मार्गदर्शन करणाऱ्या साधनाद्वारे तुम्ही सर्व केंद्रीय आणि राज्य कल्याणकारी योजनांसाठी तुमची पात्रता तपासू शकता.\n\nकाही सोप्या प्रश्नांची उत्तरे द्या आणि त्वरित वैयक्तिक मूल्यांकन मिळवा.`,
+      actionButton: {
+        label: 'पात्रता तपासणी सुरू करा',
+        route: '/eligibility',
+      },
+      intent: 'ELIGIBILITY_TOOL',
+      language,
+    };
+  }
+
+  if (language === 'Urdu') {
+    return {
+      text: `### اسکیم اہلیت کی جانچ\n\nہمارے مرحلہ وار ٹول کے ذریعے آپ تمام مرکزی اور صوبائی فلاحی اسکیموں کے لیے اپنی اہلیت چیک کر سکتے ہیں۔\n\nچند آسان سوالات کے جوابات دیں اور فوری ذاتی جائزہ حاصل کریں۔`,
+      actionButton: {
+        label: 'اہلیت جانچ شروع کریں',
+        route: '/eligibility',
+      },
+      intent: 'ELIGIBILITY_TOOL',
+      language,
+    };
+  }
+
   return {
     text: `### Scheme Eligibility Check\n\nYou can check your eligibility across all central and state welfare programmes through our structured step-by-step tool.\n\nAnswer a few simple questions regarding your occupation, age, state, and category to receive an instant personalised eligibility assessment.`,
     actionButton: {
@@ -1465,11 +1933,13 @@ function formatEligibilityCheckShortcut(language: SupportedLanguage): BotRespons
   };
 }
 
-function formatGenericExplore(language: SupportedLanguage): BotResponseResult {
+function formatGenericExplore(language: SupportedLanguage, schemes: Scheme[] = MOCK_SCHEMES): BotResponseResult {
+  const topSchemes = (schemes && schemes.length > 0 ? schemes : MOCK_SCHEMES).slice(0, 4);
+
   if (language === 'Kannada') {
     return {
       text: `### ಸರ್ಕಾರಿ ಯೋಜನೆಗಳನ್ನು ಅನ್ವೇಷಿಸಿ\n\nಸ್ಕೀಮ್ ಸಾಥಿ ಪ್ರಮುಖ ನಾಗರಿಕ ವರ್ಗಗಳ ಪರಿಶೀಲಿಸಿದ ಮಾಹಿತಿಯನ್ನು ಒಳಗೊಂಡಿದೆ:\n\n• **ರೈತರು:** ಪಿಎಂ-ಕಿಸಾನ್, ಪಿಎಂ ಫಸಲ್ ಬಿಮಾ, ಕಿಸಾನ್ ಕ್ರೆಡಿಟ್ ಕಾರ್ಡ್\n• **ಆರೋಗ್ಯ:** ಆಯುಷ್ಮಾನ್ ಭಾರತ್ (PM-JAY)\n• **ವಸತಿ:** ಪಿಎಂ ಆವಾಸ್ ಯೋಜನೆ (PMAY)\n• **ವಿದ್ಯಾರ್ಥಿಗಳು:** ರಾಷ್ಟ್ರೀಯ ವಿದ್ಯಾರ್ಥಿವೇತನ ಪೋರ್ಟಲ್ (NSP)\n• **ವ್ಯವಹಾರ:** ಪಿಎಂ ಮುದ್ರಾ ಯೋಜನೆ, ಪಿಎಂ ಸ್ವನಿಧಿ\n• **ಪಿಂಚಣಿ:** ಅಟಲ್ ಪಿಂಚಣಿ ಯೋಜನೆ (APY)\n\nಯಾವುದೇ ಯೋಜನೆಯ ಬಗ್ಗೆ ವಿವರಗಳನ್ನು ಕೇಳಿ ಅಥವಾ ಯೋಜನೆ ಸಂಗ್ರಹವನ್ನು ಬ್ರೌಸ್ ಮಾಡಿ.`,
-      schemes: MOCK_SCHEMES.slice(0, 4),
+      schemes: topSchemes,
       actionButton: {
         label: 'ಯೋಜನೆ ಸಂಗ್ರಹ ವೀಕ್ಷಿಸಿ',
         route: '/library',
@@ -1479,9 +1949,35 @@ function formatGenericExplore(language: SupportedLanguage): BotResponseResult {
     };
   }
 
+  if (language === 'Marathi') {
+    return {
+      text: `### सरकारी योजना शोधा\n\nस्कीम साथी मुख्य नागरिक श्रेणींमध्ये पडताळलेली माहिती प्रदान करते:\n\n• **शेतकरी:** पीएम-किसान, पीएम पीक विमा योजना, किसान क्रेडिट कार्ड\n• **आरोग्य:** आयुष्मान भारत (PM-JAY)\n• **गृहनिर्माण:** पीएम आवास योजना (PMAY)\n• **विद्यार्थी:** राष्ट्रीय शिष्यवृत्ती पोर्टल (NSP)\n• **व्यवसाय:** पीएम मुद्रा योजना, पीएम स्वनिधी\n• **पेन्शन:** अटल पेन्शन योजना (APY)\n\nवरील कोणत्याही योजनेबद्दल विचारा किंवा संपूर्ण योजना लायब्ररी पाहा.`,
+      schemes: topSchemes,
+      actionButton: {
+        label: 'योजना लायब्ररी पाहा',
+        route: '/library',
+      },
+      intent: 'EXPLORE_ALL_SCHEMES',
+      language,
+    };
+  }
+
+  if (language === 'Urdu') {
+    return {
+      text: `### سرکاری اسکیمیں دریافت کریں\n\nاسکیم ساتھی اہم شہری اقسام میں تصدیق شدہ معلومات فراہم کرتا ہے:\n\n• **کسان:** پی ایم کسان، پی ایم فصل بیمہ، کسان کریڈٹ کارڈ\n• **صحت:** آیوشمان بھارت (PM-JAY)\n• **رہائش:** پی ایم آواس یوجنا (PMAY)\n• **طلباء:** نیشنل اسکالرشپ پورٹل (NSP)\n• **کاروبار:** پی ایم مدرا یوجنا، پی ایم سوانیدھی\n• **پنشن:** اٹل پنشن یوجنا (APY)\n\nاوپر دی گئی کسی بھی اسکیم کے بارے میں پوچھیں، یا مکمل اسکیم لائبریری دیکھیں۔`,
+      schemes: topSchemes,
+      actionButton: {
+        label: 'اسکیم لائبریری دیکھیں',
+        route: '/library',
+      },
+      intent: 'EXPLORE_ALL_SCHEMES',
+      language,
+    };
+  }
+
   return {
     text: `### Explore Government Schemes\n\nScheme Saathi maintains verified information across key citizen categories:\n\n• **Farmers**: PM-KISAN Samman Nidhi, PM Fasal Bima Yojana, Kisan Credit Card, PM Kisan Maan-Dhan\n• **Health**: Ayushman Bharat (PM-JAY)\n• **Housing**: PM Awas Yojana (PMAY-G & PMAY-U)\n• **Students**: National Scholarship Portal (NSP)\n• **Business & Self-Employed**: PM Mudra Yojana, PM SVANidhi\n• **Seniors & Pensioners**: Atal Pension Yojana (APY)\n• **Women & Girls**: Sukanya Samriddhi Yojana (SSY)\n\nAsk about any scheme above, or browse the complete scheme library.`,
-    schemes: MOCK_SCHEMES.slice(0, 4),
+    schemes: topSchemes,
     actionButton: {
       label: 'Browse scheme library',
       route: '/library',
@@ -1516,6 +2012,30 @@ function formatFallbackResponse(language: SupportedLanguage): BotResponseResult 
     };
   }
 
+  if (language === 'Marathi') {
+    return {
+      text: `### स्कीम साथी माहिती मार्गदर्शक\n\nआमच्या पडताळलेल्या डेटाबेसमध्ये तुमच्या शब्दांशी जुळणारी विशिष्ट योजना सापडली नाही.\n\nअचूक माहिती मिळवण्यासाठी असे विचारून पाहा:\n• योजनेचे नाव सांगा (उदा. **PM-KISAN**, **आयुष्मान भारत**, **पीएम आवास**, **मुद्रा कर्ज**)\n• श्रेणीनुसार विचारा (उदा. *"शेतकऱ्यांसाठी योजना"*, *"विद्यार्थ्यांसाठी शिष्यवृत्ती"*)\n• विशिष्ट प्रश्न विचारा (उदा. *"पीएम-किसानचे काय फायदे आहेत?"*, *"आयुष्मानसाठी कोणती कागदपत्रे लागतात?"*)\n\nकिंवा संपूर्ण योजना लायब्ररी पाहा:`,
+      actionButton: {
+        label: 'योजना लायब्ररी पाहा',
+        route: '/library',
+      },
+      intent: 'FALLBACK',
+      language,
+    };
+  }
+
+  if (language === 'Urdu') {
+    return {
+      text: `### اسکیم ساتھی معلوماتی گائیڈ\n\nہمارے تصدیق شدہ ڈیٹا بیس میں آپ کے الفاظ سے مماثل کوئی مخصوص اسکیم نہیں مل سکی۔\n\nصحیح معلومات کے لیے اس طرح کوشش کریں:\n• اسکیم کا نام بتائیں (جیسے: **PM-KISAN**، **آیوشمان بھارت**، **پی ایم آواس**، **مدرا لون**)\n• قسم کے لحاظ سے پوچھیں (جیسے: *"کسانوں کے لیے اسکیمیں"*، *"طلباء کے لیے وظائف"*)\n• مخصوص سوال پوچھیں (جیسے: *"پی ایم کسان کے کیا فائدے ہیں؟"*، *"آیوشمان کے لیے کون سے دستاویزات درکار ہیں؟"*)\n\nیا مکمل اسکیم لائبریری دیکھیں:`,
+      actionButton: {
+        label: 'اسکیم لائبریری دیکھیں',
+        route: '/library',
+      },
+      intent: 'FALLBACK',
+      language,
+    };
+  }
+
   return {
     text: `### Scheme Saathi Information Guide\n\nI could not find a specific scheme matching your exact words in our verified government database.\n\nTo help you accurately, try:\n• Mentioning a scheme name (e.g. **PM-KISAN**, **Ayushman Bharat**, **PM Awas**, **PM Mudra**, **Atal Pension**, **NSP Scholarship**)\n• Asking by category (e.g. *"What schemes are available for farmers?"*, *"Scholarships for students"*)\n• Asking a specific question (e.g. *"What are the benefits of PM-KISAN?"*, *"What documents are needed for Ayushman Bharat?"*)\n\nYou can also browse the full verified scheme library:`,
     actionButton: {
@@ -1532,69 +2052,34 @@ function formatFallbackResponse(language: SupportedLanguage): BotResponseResult 
  * When the user switches language, previously displayed messages are translated
  * into the newly selected language without altering message IDs, timestamps, or context.
  */
-export function getLocalizedMessageText(msg: ChatMessage, targetLang: SupportedLanguage): string {
+export function getLocalizedMessageText(
+  msg: ChatMessage,
+  targetLang: SupportedLanguage,
+  schemes: Scheme[] = MOCK_SCHEMES
+): string {
   if (!msg.text) return '';
 
-  // For user messages: translate recognized queries or return original
+  // 1. Preserve original user messages
   if (msg.role === 'user') {
-    const norm = normalize(msg.text);
-    if (norm.includes('pm kisan') || norm.includes('pm-kisan') || norm.includes('ಪಿಎಂ ಕಿಸಾನ್') || norm.includes('पीएम किसान')) {
-      if (norm.includes('benefit') || norm.includes('ಪ್ರಯೋಜನ') || norm.includes('लाभ')) {
-        if (targetLang === 'Kannada') return 'PM-KISAN ನ ಪ್ರಯೋಜನಗಳೇನು?';
-        if (targetLang === 'Hindi') return 'PM-KISAN के क्या लाभ हैं?';
-        return 'What are its benefits?';
-      }
-      if (norm.includes('eligible') || norm.includes('ಅರ್ಹ') || norm.includes('पात्र')) {
-        if (norm.includes('am i') || norm.includes('ನಾನು') || norm.includes('क्या मैं')) {
-          if (targetLang === 'Kannada') return 'ನಾನು ಈ ಯೋಜನೆಗೆ ಅರ್ಹನೇ?';
-          if (targetLang === 'Hindi') return 'क्या मैं इस योजना के लिए पात्र हूँ?';
-          return 'Am I eligible for this scheme?';
-        }
-        if (targetLang === 'Kannada') return 'ಯಾರು ಅರ್ಹರು?';
-        if (targetLang === 'Hindi') return 'कौन पात्र है?';
-        return 'Who is eligible?';
-      }
-      if (norm.includes('document') || norm.includes('ದಾಖಲೆ') || norm.includes('दस्तावेज')) {
-        if (targetLang === 'Kannada') return 'ಯಾವ ದಾಖಲೆಗಳು ಬೇಕು?';
-        if (targetLang === 'Hindi') return 'कौन से दस्तावेज चाहिए?';
-        return 'What documents are required?';
-      }
-      if (norm.includes('apply') || norm.includes('ಅರ್ಜಿ') || norm.includes('आवेदन')) {
-        if (targetLang === 'Kannada') return 'ಅರ್ಜಿ ಸಲ್ಲಿಸುವುದು ಹೇಗೆ?';
-        if (targetLang === 'Hindi') return 'आवेदन कैसे करें?';
-        return 'How can I apply?';
-      }
-      if (norm.includes('link') || norm.includes('ಲಿಂಕ್') || norm.includes('लिंक')) {
-        if (targetLang === 'Kannada') return 'ಅಧಿಕೃತ ಅರ್ಜಿ ಲಿಂಕ್ ನೀಡಿ.';
-        if (targetLang === 'Hindi') return 'आधिकारिक आवेदन लिंक दें।';
-        return 'Give me the official application link.';
-      }
-      if (targetLang === 'Kannada') return 'PM-KISAN ಬಗ್ಗೆ ತಿಳಿಸಿ.';
-      if (targetLang === 'Hindi') return 'PM-KISAN के बारे में बताइए।';
-      return 'Tell me about PM-KISAN.';
-    }
+    return msg.text;
+  }
 
-    if (norm.includes('farmer') || norm.includes('ರೈತ') || norm.includes('किसान')) {
-      if (targetLang === 'Kannada') return 'ರೈತರಿಗೆ ಬೇರೆ ಯಾವ ಯೋಜನೆಗಳಿವೆ?';
-      if (targetLang === 'Hindi') return 'किसानों के लिए अन्य योजनाएं क्या हैं?';
-      return 'What other schemes are available for farmers?';
-    }
+  // 2. Preserve actual AI responses & errors
+  if (msg.intent === 'AI_REPLY' || msg.intent === 'AI_ERROR') {
+    return msg.text;
+  }
 
-    if (norm.includes('document') || norm.includes('ದಾಖಲೆ') || norm.includes('दस्तावेज')) {
-      if (targetLang === 'Kannada') return 'ಈ ಯೋಜನೆಗೆ ಯಾವ ದಾಖಲೆಗಳು ಬೇಕು?';
-      if (targetLang === 'Hindi') return 'इस योजना के लिए कौन से दस्तावेज चाहिए?';
-      return 'What documents are required for this scheme?';
-    }
-
+  // 3. Preserve messages already in the requested language
+  if (msg.language && msg.language === targetLang) {
     return msg.text;
   }
 
   // For bot messages: resolve the message in target language
   const scheme =
     msg.schemes?.[0] ||
-    (msg.targetSchemeId ? MOCK_SCHEMES.find((s) => s.id === msg.targetSchemeId) : null) ||
-    (msg.schemeIds?.[0] ? MOCK_SCHEMES.find((s) => s.id === msg.schemeIds![0]) : null) ||
-    findSchemeInText(msg.text);
+    (msg.targetSchemeId ? schemes.find((s) => s.id === msg.targetSchemeId) : null) ||
+    (msg.schemeIds?.[0] ? schemes.find((s) => s.id === msg.schemeIds![0]) : null) ||
+    findSchemeInText(msg.text, schemes);
   const textNorm = normalize(msg.text);
 
   if (msg.isSafetyWarning || textNorm.includes('safety') || textNorm.includes('ಸುರಕ್ಷತಾ') || textNorm.includes('सुरक्षा')) {
@@ -1628,8 +2113,430 @@ export function getLocalizedMessageText(msg: ChatMessage, targetLang: SupportedL
   }
 
   if (textNorm.includes('farmers') || textNorm.includes('ರೈತ') || textNorm.includes('किसान')) {
-    return formatCategoryRecommendations('Farmers', undefined, targetLang).text;
+    return formatCategoryRecommendations('Farmers', undefined, targetLang, schemes).text;
   }
 
   return msg.text;
+}
+
+// ===========================================================================
+// CITIZEN SERVICES MULTILINGUAL FORMATTERS (Phase 2)
+// Clean headings, official verified portals, tracking URLs, fees, turnaround
+// ===========================================================================
+
+export function formatServiceInfoResponse(
+  service: CitizenService,
+  language: SupportedLanguage
+): BotResponseResult {
+  const isKarnataka = service.state?.toLowerCase() === 'karnataka';
+  const levelLabel = service.level === 'state' ? (service.state || 'State Government') : 'Central Government (Government of India)';
+
+  let text = '';
+  if (language === 'Kannada') {
+    text = [
+      `### ${service.title} (${service.shortName || service.title})`,
+      '',
+      `**ಇಲಾಖೆ / ಪ್ರಾಧಿಕಾರ**\n${service.department} (${levelLabel})`,
+      '',
+      `**ಸೇವೆಯ ವಿವರ**\n${service.description}`,
+      '',
+      `**ಅರ್ಹತೆ**\n${service.eligibility || 'ಮಾಹಿತಿ ಅಧಿಕೃತ ದಾಖಲೆಗಳಲ್ಲಿ ಪ್ರಸ್ತುತ ಲಭ್ಯವಿಲ್ಲ / ಪರಿಶೀಲನೆಯಲ್ಲಿದೆ.'}`,
+      '',
+      `**ಅಗತ್ಯ ದಾಖಲೆಗಳು**`,
+      ...(service.requiredDocuments && service.requiredDocuments.length > 0
+        ? service.requiredDocuments.map((d) => `• ${d}`)
+        : ['• ಮಾಹಿತಿ ಅಧಿಕೃತ ದಾಖಲೆಗಳಲ್ಲಿ ಪ್ರಸ್ತುತ ಲಭ್ಯವಿಲ್ಲ / ಪರಿಶೀಲನೆಯಲ್ಲಿದೆ.']),
+      '',
+      `**ಅರ್ಜಿ ಶುಲ್ಕ ಮತ್ತು ವಿಲೇವಾರಿ ಕಾಲಮಿತಿ**\n• ಸೇವಾ ಶುಲ್ಕ: ${service.serviceFee || 'ಮಾಹಿತಿ ಲಭ್ಯವಿಲ್ಲ / ಉಚಿತ'}\n• ವಿಲೇವಾರಿ ಕಾಲಮಿತಿ: ${service.turnaroundDays ? `${service.turnaroundDays} ಕೆಲಸದ ದಿನಗಳು` : 'ಮಾಹಿತಿ ಅಧಿಕೃತ ದಾಖಲೆಗಳಲ್ಲಿ ಪ್ರಸ್ತುತ ಲಭ್ಯವಿಲ್ಲ'}`,
+      '',
+      `**ಅರ್ಜಿ ಸಲ್ಲಿಸುವ ವಿಧಾನ**\n${service.applicationSteps || 'ಅಧಿಕೃತ ಸರ್ಕಾರಿ ಪೋರ್ಟಲ್ ಅಥವಾ ಸೇವಾ ಕೇಂದ್ರದ ಮೂಲಕ ಅರ್ಜಿ ಸಲ್ಲಿಸಿ.'}`,
+      ...(service.offlineCenters ? ['', `**ಆಫ್‌ಲೈನ್ ಕೇಂದ್ರಗಳು**\n${service.offlineCenters}`] : []),
+      '',
+      `**ಅಧಿಕೃತ ಪೋರ್ಟಲ್ ಮತ್ತು ಅರ್ಜಿ ಸ್ಥಿತಿ**\n• ಅಧಿಕೃತ ವೆಬ್‌ಸೈಟ್: [${service.officialUrl}](${service.officialUrl})`,
+      ...(service.trackingUrl ? [`• ಅರ್ಜಿ ಸ್ಥಿತಿ ಟ್ರ್ಯಾಕಿಂಗ್: [${service.trackingUrl}](${service.trackingUrl})`] : []),
+      '',
+      `*ಸೂಚನೆ: ಸ್ಕೀಮ್ ಸಾಥಿ ನಾಗರಿಕ ಸೇವೆಗಳ ಮಾಹಿತಿ ನೀಡುವ ಪೋರ್ಟಲ್ ಆಗಿದೆ. ಅಧಿಕೃತ ಸರ್ಕಾರಿ ವೆಬ್‌ಸೈಟ್‌ನಲ್ಲಿ ಮಾತ್ರ ಅರ್ಜಿ ಸಲ್ಲಿಸಿ.*`,
+    ].join('\n');
+  } else if (language === 'Hindi') {
+    text = [
+      `### ${service.title} (${service.shortName || service.title})`,
+      '',
+      `**विभाग / प्राधिकरण**\n${service.department} (${levelLabel})`,
+      '',
+      `**सेवा का विवरण**\n${service.description}`,
+      '',
+      `**पात्रता**\n${service.eligibility || 'जानकारी वर्तमान में आधिकारिक रिकॉर्ड में उपलब्ध नहीं है।'}`,
+      '',
+      `**आवश्यक दस्तावेज**`,
+      ...(service.requiredDocuments && service.requiredDocuments.length > 0
+        ? service.requiredDocuments.map((d) => `• ${d}`)
+        : ['• जानकारी वर्तमान में आधिकारिक रिकॉर्ड में उपलब्ध नहीं है।']),
+      '',
+      `**सेवा शुल्क और समय-सीमा**\n• सेवा शुल्क: ${service.serviceFee || 'जानकारी उपलब्ध नहीं / निःशुल्क'}\n• प्रसंस्करण समय: ${service.turnaroundDays ? `${service.turnaroundDays} कार्य दिवस` : 'जानकारी वर्तमान में आधिकारिक रिकॉर्ड में उपलब्ध नहीं है'}`,
+      '',
+      `**आवेदन प्रक्रिया**\n${service.applicationSteps || 'आधिकारिक पोर्टल अथवा सेवा केंद्र के माध्यम से आवेदन करें।'}`,
+      ...(service.offlineCenters ? ['', `**ऑफलाइन केंद्र**\n${service.offlineCenters}`] : []),
+      '',
+      `**आधिकारिक लिंक एवं आवेदन स्थिति**\n• आधिकारिक पोर्टल: [${service.officialUrl}](${service.officialUrl})`,
+      ...(service.trackingUrl ? [`• आवेदन स्थिति ट्रैक करें: [${service.trackingUrl}](${service.trackingUrl})`] : []),
+      '',
+      `*नोट: स्कीम साथी केवल सूचनात्मक मार्गदर्शन प्रदान करता है। केवल आधिकारिक सरकारी पोर्टल पर ही आवेदन करें।*`,
+    ].join('\n');
+  } else if (language === 'Tamil') {
+    text = [
+      `### ${service.title} (${service.shortName || service.title})`,
+      '',
+      `**துறை / அதிகாரம்**\n${service.department} (${levelLabel})`,
+      '',
+      `**சேவை விவரம்**\n${service.description}`,
+      '',
+      `**தகுதி**\n${service.eligibility || 'தகவல் அதிகாரப்பூர்வ பதிவுகளில் தற்போது கிடைக்கவில்லை.'}`,
+      '',
+      `**தேவையான ஆவணங்கள்**`,
+      ...(service.requiredDocuments && service.requiredDocuments.length > 0
+        ? service.requiredDocuments.map((d) => `• ${d}`)
+        : ['• தகவல் அதிகாரப்பூர்வ பதிவுகளில் தற்போது கிடைக்கவில்லை.']),
+      '',
+      `**கட்டணம் மற்றும் கால அளவு**\n• சேவைக் கட்டணம்: ${service.serviceFee || 'இலவசம் / கிடைக்கவில்லை'}\n• செயலாக்க காலம்: ${service.turnaroundDays ? `${service.turnaroundDays} வேலை நாட்கள்` : 'தகவல் கிடைக்கவில்லை'}`,
+      '',
+      `**விண்ணப்பிக்கும் முறை**\n${service.applicationSteps || 'அதிகாரப்பூர்வ போர்டல் மூலம் விண்ணப்பிக்கவும்.'}`,
+      ...(service.offlineCenters ? ['', `**ஆஃப்லைன் மையங்கள்**\n${service.offlineCenters}`] : []),
+      '',
+      `**அதிகாரப்பூர்வ இணைப்பு**\n• அதிகாரப்பூர்வ தளம்: [${service.officialUrl}](${service.officialUrl})`,
+      ...(service.trackingUrl ? [`• விண்ணப்ப நிலை: [${service.trackingUrl}](${service.trackingUrl})`] : []),
+    ].join('\n');
+  } else if (language === 'Marathi') {
+    text = [
+      `### ${service.title} (${service.shortName || service.title})`,
+      '',
+      `**विभाग / प्राधिकरण**\n${service.department} (${levelLabel})`,
+      '',
+      `**सेवेचे स्वरूप**\n${service.description}`,
+      '',
+      `**पात्रता**\n${service.eligibility || 'माहिती अधिकृत नोंदींमध्ये उपलब्ध नाही.'}`,
+      '',
+      `**आवश्यक कागदपत्रे**`,
+      ...(service.requiredDocuments && service.requiredDocuments.length > 0
+        ? service.requiredDocuments.map((d) => `• ${d}`)
+        : ['• माहिती अधिकृत नोंदींमध्ये उपलब्ध नाही.']),
+      '',
+      `**सेवा शुल्क आणि कालावधी**\n• सेवा शुल्क: ${service.serviceFee || 'माहिती उपलब्ध नाही / मोफत'}\n• लागणारा कालावधी: ${service.turnaroundDays ? `${service.turnaroundDays} कामाचे दिवस` : 'माहिती उपलब्ध नाही'}`,
+      '',
+      `**अर्ज प्रक्रिया**\n${service.applicationSteps || 'अधिकृत पोर्टलवर अर्ज करा.'}`,
+      ...(service.offlineCenters ? ['', `**ऑफलाइन केंद्रे**\n${service.offlineCenters}`] : []),
+      '',
+      `**अधिकृत पोर्टल आणि ट्रॅकिंग**\n• अधिकृत संकेतस्थळ: [${service.officialUrl}](${service.officialUrl})`,
+      ...(service.trackingUrl ? [`• अर्जाची स्थिती: [${service.trackingUrl}](${service.trackingUrl})`] : []),
+    ].join('\n');
+  } else if (language === 'Urdu') {
+    text = [
+      `### ${service.title} (${service.shortName || service.title})`,
+      '',
+      `**محکمہ / اتھارٹی**\n${service.department} (${levelLabel})`,
+      '',
+      `**سروس کی تفصیل**\n${service.description}`,
+      '',
+      `**اہلیت**\n${service.eligibility || 'معلومات فی الحال سرکاری ریکارڈ میں دستیاب نہیں ہے۔'}`,
+      '',
+      `**ضروری دستاویزات**`,
+      ...(service.requiredDocuments && service.requiredDocuments.length > 0
+        ? service.requiredDocuments.map((d) => `• ${d}`)
+        : ['• معلومات فی الحال سرکاری ریکارڈ میں دستیاب نہیں ہے۔']),
+      '',
+      `**فیس اور پروسیسنگ وقت**\n• فیس: ${service.serviceFee || 'دستیاب نہیں / مفت'}\n• وقت: ${service.turnaroundDays ? `${service.turnaroundDays} کام کے دن` : 'دستیاب نہیں'}`,
+      '',
+      `**درخواست کا طریقہ**\n${service.applicationSteps || 'سرکاری پورٹل پر درخواست دیں۔'}`,
+      ...(service.offlineCenters ? ['', `**آف لائن مراکز**\n${service.offlineCenters}`] : []),
+      '',
+      `**سرکاری لنک اور اسٹیٹس**\n• سرکاری پورٹل: [${service.officialUrl}](${service.officialUrl})`,
+      ...(service.trackingUrl ? [`• درخواست کی صورتحال: [${service.trackingUrl}](${service.trackingUrl})`] : []),
+    ].join('\n');
+  } else {
+    // English (default)
+    text = [
+      `### ${service.title} (${service.shortName || service.title})`,
+      '',
+      `**Department / Authority**\n${service.department} (${levelLabel})`,
+      '',
+      `**Service Description**\n${service.description}`,
+      '',
+      `**Eligibility**\n${service.eligibility || 'Information currently unavailable from official records.'}`,
+      '',
+      `**Required Documents**`,
+      ...(service.requiredDocuments && service.requiredDocuments.length > 0
+        ? service.requiredDocuments.map((d) => `• ${d}`)
+        : ['• Information currently unavailable from official records.']),
+      '',
+      `**Service Fee & Turnaround Time**\n• Fee: ${service.serviceFee || 'Information currently unavailable'}\n• Processing Turnaround: ${service.turnaroundDays ? `${service.turnaroundDays} working days` : 'Information currently unavailable from official records'}`,
+      '',
+      `**How to Apply**\n${service.applicationSteps || 'Apply through the official portal or designated citizen service center.'}`,
+      ...(service.offlineCenters ? ['', `**Designated Centers / Seva Kendras**\n${service.offlineCenters}`] : []),
+      '',
+      `**Official Portal & Status Tracking**\n• Official Portal: [${service.officialUrl}](${service.officialUrl})`,
+      ...(service.trackingUrl ? [`• Track Application Status: [${service.trackingUrl}](${service.trackingUrl})`] : []),
+      '',
+      `*Note: Scheme Saathi provides verified procedural guidance. Always submit your application on the official government portal.*`,
+    ].join('\n');
+  }
+
+  return {
+    text,
+    services: [service],
+    targetServiceId: service.id,
+    intent: 'CITIZEN_SERVICE_INFO',
+    language,
+  };
+}
+
+export function formatServiceDocumentsResponse(
+  service: CitizenService,
+  language: SupportedLanguage
+): BotResponseResult {
+  let text = '';
+  if (language === 'Kannada') {
+    text = [
+      `### ${service.title} – ಅಗತ್ಯ ದಾಖಲೆಗಳು`,
+      '',
+      `${service.title} ಸೇವೆಗಾಗಿ ಅರ್ಜಿ ಸಲ್ಲಿಸಲು ಈ ಕೆಳಗಿನ ದಾಖಲೆಗಳು ಅಗತ್ಯವಾಗಿವೆ:`,
+      '',
+      ...(service.requiredDocuments && service.requiredDocuments.length > 0
+        ? service.requiredDocuments.map((d) => `• ${d}`)
+        : ['• ಅಗತ್ಯ ದಾಖಲೆಗಳ ವಿವರ ಅಧಿಕೃತ ದಾಖಲೆಗಳಲ್ಲಿ ಪ್ರಸ್ತುತ ಲಭ್ಯವಿಲ್ಲ.']),
+      '',
+      `ಅಧಿಕೃತ ಪೋರ್ಟಲ್: [${service.officialUrl}](${service.officialUrl})`,
+    ].join('\n');
+  } else if (language === 'Hindi') {
+    text = [
+      `### ${service.title} – आवश्यक दस्तावेज`,
+      '',
+      `${service.title} के लिए आवेदन करने हेतु निम्नलिखित दस्तावेज आवश्यक हैं:`,
+      '',
+      ...(service.requiredDocuments && service.requiredDocuments.length > 0
+        ? service.requiredDocuments.map((d) => `• ${d}`)
+        : ['• आवश्यक दस्तावेजों का विवरण वर्तमान में आधिकारिक रिकॉर्ड में उपलब्ध नहीं है।']),
+      '',
+      `आधिकारिक पोर्टल: [${service.officialUrl}](${service.officialUrl})`,
+    ].join('\n');
+  } else {
+    text = [
+      `### Required Documents for ${service.title}`,
+      '',
+      `The following documents are required to apply for ${service.title}:`,
+      '',
+      ...(service.requiredDocuments && service.requiredDocuments.length > 0
+        ? service.requiredDocuments.map((d) => `• ${d}`)
+        : ['• Required document details are currently unavailable from official records.']),
+      '',
+      `Official Portal: [${service.officialUrl}](${service.officialUrl})`,
+    ].join('\n');
+  }
+
+  return {
+    text,
+    services: [service],
+    targetServiceId: service.id,
+    intent: 'CITIZEN_SERVICE_DOCUMENTS',
+    language,
+  };
+}
+
+export function formatServiceApplicationResponse(
+  service: CitizenService,
+  language: SupportedLanguage
+): BotResponseResult {
+  let text = '';
+  if (language === 'Kannada') {
+    text = [
+      `### ${service.title} – ಅರ್ಜಿ ಸಲ್ಲಿಸುವ ವಿಧಾನ`,
+      '',
+      `**ಅರ್ಜಿ ಪ್ರಕ್ರಿಯೆ:**\n${service.applicationSteps || 'ಅಧಿಕೃತ ಪೋರ್ಟಲ್ ಮೂಲಕ ಅರ್ಜಿ ಸಲ್ಲಿಸಿ.'}`,
+      ...(service.offlineCenters ? ['', `**ಆಫ್‌ಲೈನ್ ಸೇವಾ ಕೇಂದ್ರಗಳು:**\n${service.offlineCenters}`] : []),
+      '',
+      `ಅಧಿಕೃತ ಅರ್ಜಿ ಲಿಂಕ್: [${service.officialUrl}](${service.officialUrl})`,
+    ].join('\n');
+  } else if (language === 'Hindi') {
+    text = [
+      `### ${service.title} – आवेदन कैसे करें`,
+      '',
+      `**आवेदन प्रक्रिया:**\n${service.applicationSteps || 'आधिकारिक पोर्टल के माध्यम से आवेदन करें।'}`,
+      ...(service.offlineCenters ? ['', `**ऑफलाइन सेवा केंद्र:**\n${service.offlineCenters}`] : []),
+      '',
+      `आधिकारिक आवेदन लिंक: [${service.officialUrl}](${service.officialUrl})`,
+    ].join('\n');
+  } else {
+    text = [
+      `### How to Apply for ${service.title}`,
+      '',
+      `**Application Steps:**\n${service.applicationSteps || 'Submit your application through the official government portal.'}`,
+      ...(service.offlineCenters ? ['', `**Designated Centers / Seva Kendras:**\n${service.offlineCenters}`] : []),
+      '',
+      `Official Application Portal: [${service.officialUrl}](${service.officialUrl})`,
+    ].join('\n');
+  }
+
+  return {
+    text,
+    services: [service],
+    targetServiceId: service.id,
+    intent: 'CITIZEN_SERVICE_APPLICATION',
+    language,
+  };
+}
+
+export function formatServiceFeesResponse(
+  service: CitizenService,
+  language: SupportedLanguage
+): BotResponseResult {
+  const turnaroundStr = service.turnaroundDays ? `${service.turnaroundDays} working days` : 'Information currently unavailable from official records';
+  const turnaroundKn = service.turnaroundDays ? `${service.turnaroundDays} ಕೆಲಸದ ದಿನಗಳು` : 'ಮಾಹಿತಿ ಅಧಿಕೃತ ದಾಖಲೆಗಳಲ್ಲಿ ಪ್ರಸ್ತುತ ಲಭ್ಯವಿಲ್ಲ';
+  const turnaroundHi = service.turnaroundDays ? `${service.turnaroundDays} कार्य दिवस` : 'जानकारी वर्तमान में आधिकारिक रिकॉर्ड में उपलब्ध नहीं है';
+
+  let text = '';
+  if (language === 'Kannada') {
+    text = [
+      `### ${service.title} – ಸೇವಾ ಶುಲ್ಕ ಮತ್ತು ವಿಲೇವಾರಿ ಕಾಲಮಿತಿ`,
+      '',
+      `• **ಸೇವಾ ಶುಲ್ಕ:** ${service.serviceFee || 'ಮಾಹಿತಿ ಲಭ್ಯವಿಲ್ಲ'}`,
+      `• **ವಿಲೇವಾರಿ ಕಾಲಮಿತಿ:** ${turnaroundKn}`,
+      '',
+      `ಅಧಿಕೃತ ಪೋರ್ಟಲ್: [${service.officialUrl}](${service.officialUrl})`,
+    ].join('\n');
+  } else if (language === 'Hindi') {
+    text = [
+      `### ${service.title} – सेवा शुल्क एवं प्रसंस्करण समय`,
+      '',
+      `• **सेवा शुल्क:** ${service.serviceFee || 'जानकारी उपलब्ध नहीं'}`,
+      `• **प्रसंस्करण समय:** ${turnaroundHi}`,
+      '',
+      `आधिकारिक पोर्टल: [${service.officialUrl}](${service.officialUrl})`,
+    ].join('\n');
+  } else {
+    text = [
+      `### Service Fees & Processing Turnaround for ${service.title}`,
+      '',
+      `• **Service Fee:** ${service.serviceFee || 'Information currently unavailable'}`,
+      `• **Processing Turnaround:** ${turnaroundStr}`,
+      '',
+      `Official Portal: [${service.officialUrl}](${service.officialUrl})`,
+    ].join('\n');
+  }
+
+  return {
+    text,
+    services: [service],
+    targetServiceId: service.id,
+    intent: 'CITIZEN_SERVICE_FEES',
+    language,
+  };
+}
+
+export function formatServiceOfficialLinkResponse(
+  service: CitizenService,
+  language: SupportedLanguage
+): BotResponseResult {
+  let text = '';
+  if (language === 'Kannada') {
+    text = [
+      `### ${service.title} – ಅಧಿಕೃತ ಜಾಲತಾಣ`,
+      '',
+      `${service.title} ಸೇವೆಗೆ ನೇರ ಅಧಿಕೃತ ಸರ್ಕಾರಿ ಪೋರ್ಟಲ್:`,
+      `[${service.officialUrl}](${service.officialUrl})`,
+      '',
+      `*ಪರಿಶೀಲಿಸಿದ ಇಲಾಖೆ: ${service.department}*`,
+    ].join('\n');
+  } else if (language === 'Hindi') {
+    text = [
+      `### ${service.title} – आधिकारिक पोर्टल लिंक`,
+      '',
+      `${service.title} के लिए सीधा आधिकारिक सरकारी पोर्टल:`,
+      `[${service.officialUrl}](${service.officialUrl})`,
+      '',
+      `*सत्यापित विभाग: ${service.department}*`,
+    ].join('\n');
+  } else {
+    text = [
+      `### Official Portal for ${service.title}`,
+      '',
+      `Access the official verified government portal for ${service.title} here:`,
+      `[${service.officialUrl}](${service.officialUrl})`,
+      '',
+      `*Department: ${service.department}*`,
+    ].join('\n');
+  }
+
+  return {
+    text,
+    services: [service],
+    targetServiceId: service.id,
+    intent: 'CITIZEN_SERVICE_LINK',
+    language,
+  };
+}
+
+export function formatServiceTrackingResponse(
+  service: CitizenService,
+  language: SupportedLanguage
+): BotResponseResult {
+  let text = '';
+  if (!service.trackingUrl) {
+    if (language === 'Kannada') {
+      text = [
+        `### ${service.title} – ಅರ್ಜಿ ಸ್ಥಿತಿ`,
+        '',
+        `ಈ ಸೇವೆಗೆ ಪ್ರತ್ಯೇಕ ಆನ್‌ಲೈನ್ ಟ್ರ್ಯಾಕಿಂಗ್ ಲಿಂಕ್ ಲಭ್ಯವಿಲ್ಲ. ದಯವಿಟ್ಟು ಅಧಿಕೃತ ಪೋರ್ಟಲ್‌ನಲ್ಲಿ ಲಾಗಿನ್ ಆಗಿ ಅಥವಾ ಸಂಬಂಧಪಟ್ಟ ಇಲಾಖೆಯ ಕಚೇರಿಯನ್ನು ಸಂಪರ್ಕಿಸಿ:`,
+        `[${service.officialUrl}](${service.officialUrl})`,
+      ].join('\n');
+    } else if (language === 'Hindi') {
+      text = [
+        `### ${service.title} – आवेदन स्थिति ट्रैकिंग`,
+        '',
+        `इस सेवा के लिए कोई अलग ऑनलाइन ट्रैकिंग लिंक उपलब्ध नहीं है। कृपया आधिकारिक पोर्टल पर लॉगिन करें:`,
+        `[${service.officialUrl}](${service.officialUrl})`,
+      ].join('\n');
+    } else {
+      text = [
+        `### Track Application Status for ${service.title}`,
+        '',
+        `A direct status tracking link is currently unavailable for this service. Please log in to the official portal to check your application status:`,
+        `[${service.officialUrl}](${service.officialUrl})`,
+      ].join('\n');
+    }
+  } else {
+    if (language === 'Kannada') {
+      text = [
+        `### ${service.title} – ಅರ್ಜಿ ಸ್ಥಿತಿ ಟ್ರ್ಯಾಕಿಂಗ್`,
+        '',
+        `ನಿಮ್ಮ ಅರ್ಜಿಯ ಸ್ಥಿತಿಯನ್ನು ಪರಿಶೀಲಿಸಲು ಈ ಅಧಿಕೃತ ಟ್ರ್ಯಾಕಿಂಗ್ ಲಿಂಕ್ ಬಳಸಿ:`,
+        `[${service.trackingUrl}](${service.trackingUrl})`,
+        '',
+        `ನಿಮ್ಮ ಅರ್ಜಿ ಸಂಖ್ಯೆ (Acknowledgement / Application Number) ನಮೂದಿಸಿ ಸ್ಥಿತಿ ಪರಿಶೀಲಿಸಬಹುದು.`,
+      ].join('\n');
+    } else if (language === 'Hindi') {
+      text = [
+        `### ${service.title} – आवेदन स्थिति ट्रैकिंग`,
+        '',
+        `अपने आवेदन की स्थिति की जांच करने के लिए आधिकारिक ट्रैकिंग लिंक:`,
+        `[${service.trackingUrl}](${service.trackingUrl})`,
+        '',
+        `आवेदन संख्या (Application / Acknowledgement Number) दर्ज करके स्थिति की जांच करें।`,
+      ].join('\n');
+    } else {
+      text = [
+        `### Track Application Status for ${service.title}`,
+        '',
+        `You can check the real-time status of your application directly on the official portal:`,
+        `[${service.trackingUrl}](${service.trackingUrl})`,
+        '',
+        `Enter your Acknowledgement / Application Number to view the latest processing update.`,
+      ].join('\n');
+    }
+  }
+
+  return {
+    text,
+    services: [service],
+    targetServiceId: service.id,
+    intent: 'CITIZEN_SERVICE_TRACKING',
+    language,
+  };
 }

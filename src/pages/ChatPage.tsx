@@ -18,6 +18,7 @@ import { ThemeToggle } from '../components/ThemeToggle';
 import { SchemeCard } from '../components/SchemeCard';
 import { FeedbackModal } from '../components/FeedbackModal';
 import { generateLocalReply, getLocalizedMessageText, BotResponseResult } from '../lib/responder';
+import { invokeAiAssistant, buildAiHistory } from '../lib/aiClient';
 import { ChatMessage, FeedbackData } from '../types';
 
 /**
@@ -237,7 +238,9 @@ export const ChatPage: React.FC = () => {
     updateFeedback, 
     showToast,
     language,
-    t
+    t,
+    schemes,
+    citizenServices
   } = useApp();
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -250,6 +253,7 @@ export const ChatPage: React.FC = () => {
   const [feedbackModalOpen, setFeedbackModalOpen] = useState(false);
   const [activeFeedbackMessageId, setActiveFeedbackMessageId] = useState<string | null>(null);
   const [thanksMessageId, setThanksMessageId] = useState<string | null>(null);
+  const [isAiLoading, setIsAiLoading] = useState(false);
   
   // Transient safety messages (displayed on screen, but NEVER saved to localStorage)
   const [transientSafetyMessages, setTransientSafetyMessages] = useState<ChatMessage[]>([]);
@@ -290,7 +294,7 @@ export const ChatPage: React.FC = () => {
 
   useEffect(() => {
     scrollToBottom();
-  }, [activeChat?.messages, transientSafetyMessages, isTyping, streamedText]);
+  }, [activeChat?.messages, transientSafetyMessages, isTyping, isAiLoading, streamedText]);
 
   // Clean up streaming timer on unmount
   useEffect(() => {
@@ -311,10 +315,11 @@ export const ChatPage: React.FC = () => {
   ];
 
   const handleSendMessage = (textToSend?: string) => {
-    const text = (textToSend || inputText).trim();
-    if (!text || isStreaming || isTyping) return;
+    // Strictly preserve only the submitted text. Never concatenate previous responses or outside text.
+    const text = typeof textToSend === 'string' ? textToSend.trim() : inputText.trim();
+    if (!text || isStreaming || isTyping || isAiLoading) return;
 
-    // Reset textarea height and text
+    // Reset textarea height and text immediately
     setInputText('');
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto';
@@ -325,8 +330,8 @@ export const ChatPage: React.FC = () => {
       targetChatId = createNewChat();
     }
 
-    // Safety rule check and intent generation with active conversation history and selected language
-    const reply = generateLocalReply(text, user, activeChat?.messages, language);
+    // Safety rule check and intent generation with active conversation history, selected language, schemes, and citizen services
+    const reply = generateLocalReply(text, user, activeChat?.messages, language, schemes, citizenServices);
     if (reply.isSafetyWarning) {
       const ephemeralUserMsg: ChatMessage = {
         id: 'msg-transient-u-' + Date.now(),
@@ -351,7 +356,7 @@ export const ChatPage: React.FC = () => {
       return;
     }
 
-    // Normal message flow: save user message to chat
+    // Normal message flow: save user message to chat exactly as typed
     const userMsg: ChatMessage = {
       id: 'msg-u-' + Date.now(),
       role: 'user',
@@ -364,8 +369,18 @@ export const ChatPage: React.FC = () => {
 
     appendMessage(targetChatId, userMsg);
 
-    // Start bot reply workflow with ~600ms animated typing dots
-    executeBotReply(targetChatId, text, reply);
+    // If the rule-based engine returned FALLBACK and the user is signed in,
+    // escalate to the AI assistant. Otherwise use the local reply as usual.
+    const shouldUseAi =
+      reply.intent === 'FALLBACK' &&
+      user?.signedIn === true;
+
+    if (shouldUseAi) {
+      executeAiReply(targetChatId, text);
+    } else {
+      // Start bot reply workflow with ~600ms animated typing dots
+      executeBotReply(targetChatId, text, reply);
+    }
   };
 
   const executeBotReply = (chatSessionId: string, _query: string, precomputedReply: BotResponseResult) => {
@@ -409,6 +424,97 @@ export const ChatPage: React.FC = () => {
     }, 600);
   };
 
+  /**
+   * Calls the secure Supabase Edge Function (scheme-assistant) and streams the
+   * AI reply word-by-word using the same animation as the rule-based engine.
+   * Falls back to the local FALLBACK response on any error.
+   */
+  const executeAiReply = async (chatSessionId: string, userQuery: string) => {
+    setIsTyping(true);
+    isCancelledRef.current = false;
+
+    // Build conversation history (prior messages before the newly submitted userQuery)
+    // To prevent duplicate messages or sending the current userQuery twice,
+    // take only previous turns from the active chat session.
+    const allChatMsgs = activeChat?.messages || [];
+    const priorMsgs = allChatMsgs.filter((m) => m.role === 'user' || m.role === 'bot' || m.role === 'assistant');
+    // If the latest message in state is already the new user message, exclude it from history
+    const historySource = priorMsgs.length > 0 && priorMsgs[priorMsgs.length - 1].role === 'user' && priorMsgs[priorMsgs.length - 1].text === userQuery
+      ? priorMsgs.slice(0, -1)
+      : priorMsgs;
+
+    const history = buildAiHistory(historySource.slice(-10));
+
+    // Small delay matching the typing indicator UX
+    await new Promise<void>((resolve) => setTimeout(resolve, 600));
+
+    if (isCancelledRef.current) {
+      setIsTyping(false);
+      return;
+    }
+
+    setIsTyping(false);
+    setIsAiLoading(true);
+
+    const { reply: aiText, error: aiError } = await invokeAiAssistant(
+      userQuery,
+      language,
+      history
+    );
+
+    if (isCancelledRef.current) {
+      setIsAiLoading(false);
+      return;
+    }
+
+    setIsAiLoading(false);
+
+    if (aiError || !aiText) {
+      // Fall back gracefully: show the error as a bot message
+      const errorText = aiError || 'AI service is temporarily unavailable. Please try again.';
+      const errorResult: BotResponseResult = {
+        text: errorText,
+        intent: 'AI_ERROR',
+        language,
+      };
+      executeBotReply(chatSessionId, userQuery, errorResult);
+      return;
+    }
+
+    // Stream the AI reply word-by-word exactly like the rule-based engine
+    const aiResult: BotResponseResult = {
+      text: aiText,
+      intent: 'AI_REPLY',
+      language,
+    };
+
+    setStreamingTargetResult(aiResult);
+    setIsStreaming(true);
+
+    const words = aiText.split(' ');
+    let currentWordIndex = 0;
+    let accumulated = '';
+
+    streamTimerRef.current = setInterval(() => {
+      if (isCancelledRef.current) {
+        if (streamTimerRef.current) clearInterval(streamTimerRef.current);
+        setIsStreaming(false);
+        finalizeMessage(chatSessionId, accumulated, aiResult);
+        return;
+      }
+
+      if (currentWordIndex < words.length) {
+        accumulated += (currentWordIndex === 0 ? '' : ' ') + words[currentWordIndex];
+        setStreamedText(accumulated);
+        currentWordIndex++;
+      } else {
+        if (streamTimerRef.current) clearInterval(streamTimerRef.current);
+        setIsStreaming(false);
+        finalizeMessage(chatSessionId, accumulated, aiResult);
+      }
+    }, 25);
+  };
+
   const handleStopStreaming = () => {
     isCancelledRef.current = true;
     if (streamTimerRef.current) {
@@ -416,6 +522,7 @@ export const ChatPage: React.FC = () => {
     }
     setIsStreaming(false);
     setIsTyping(false);
+    setIsAiLoading(false);
 
     if (activeChatId && streamingTargetResult) {
       finalizeMessage(activeChatId, streamedText, streamingTargetResult);
@@ -435,10 +542,13 @@ export const ChatPage: React.FC = () => {
       timestamp: Date.now(),
       schemeIds: targetResult.schemes?.map((s) => s.id) || [],
       schemes: targetResult.schemes,
+      serviceIds: targetResult.services?.map((s) => s.id) || [],
+      services: targetResult.services,
       actionButton: targetResult.actionButton,
       language,
       intent: targetResult.intent,
-      targetSchemeId: targetResult.schemes?.[0]?.id,
+      targetSchemeId: targetResult.targetSchemeId || targetResult.schemes?.[0]?.id,
+      targetServiceId: targetResult.targetServiceId || targetResult.services?.[0]?.id,
     };
 
     appendMessage(chatSessionId, botMsg);
@@ -533,7 +643,7 @@ export const ChatPage: React.FC = () => {
           aria-label="Chat messages"
           aria-live="polite"
         >
-          {allMessages.length === 0 && !isTyping && !isStreaming ? (
+          {allMessages.length === 0 && !isTyping && !isStreaming && !isAiLoading ? (
             /* Empty Chat State */
             <div className="max-w-xl mx-auto py-12 text-center my-auto">
               <div className="w-14 h-14 mx-auto rounded-2xl bg-[#1F6B4A] text-[#FBF8F1] flex items-center justify-center font-bold text-xl shadow-md mb-4">
@@ -547,16 +657,16 @@ export const ChatPage: React.FC = () => {
               </p>
 
               {/* Six suggestion chips, scrollable sideways on mobile */}
-              <div className="flex flex-nowrap sm:grid sm:grid-cols-2 gap-3 text-left overflow-x-auto pb-3 sm:pb-0 scrollbar-none">
+              <div className="flex flex-nowrap sm:grid sm:grid-cols-2 gap-3 text-left rtl:text-right overflow-x-auto pb-3 sm:pb-0 scrollbar-none">
                 {suggestionChips.map((chip, idx) => (
                   <button
                     key={idx}
                     type="button"
                     onClick={() => handleSendMessage(chip.query)}
-                    className="p-3.5 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface)] hover:bg-[var(--color-surface-subtle)] hover:border-[var(--color-primary)] text-sm font-semibold text-[var(--color-text)] shadow-xs transition-all flex items-center justify-between group active:scale-98 shrink-0 w-64 sm:w-auto cursor-pointer"
+                    className="p-3.5 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface)] hover:bg-[var(--color-surface-subtle)] hover:border-[var(--color-primary)] text-sm font-semibold text-[var(--color-text)] shadow-xs transition-all flex items-center justify-between group active:scale-98 shrink-0 w-64 sm:w-auto cursor-pointer text-left rtl:text-right"
                   >
                     <span>{chip.label}</span>
-                    <ArrowRight className="w-4 h-4 text-[var(--color-muted)] group-hover:text-[var(--color-primary)] group-hover:translate-x-1 transition-transform shrink-0" />
+                    <ArrowRight className="w-4 h-4 text-[var(--color-muted)] group-hover:text-[var(--color-primary)] group-hover:translate-x-1 rtl:group-hover:-translate-x-1 rtl:rotate-180 transition-transform shrink-0" />
                   </button>
                 ))}
               </div>
@@ -570,8 +680,8 @@ export const ChatPage: React.FC = () => {
                 >
                   {msg.role === 'user' ? (
                     /* User message in forest green with cream text */
-                    <div className="max-w-lg bg-[#1F6B4A] text-[#FBF8F1] px-4.5 py-3 rounded-2xl rounded-tr-xs text-sm font-medium shadow-xs leading-relaxed break-words">
-                      {getLocalizedMessageText(msg, language)}
+                    <div className="max-w-lg bg-[#1F6B4A] text-[#FBF8F1] px-4.5 py-3 rounded-2xl rounded-tr-xs rtl:rounded-tr-2xl rtl:rounded-tl-xs text-sm font-medium shadow-xs leading-relaxed break-words">
+                      {getLocalizedMessageText(msg, language, schemes)}
                     </div>
                   ) : (
                     /* Bot message in surface colour with small logo */
@@ -581,8 +691,8 @@ export const ChatPage: React.FC = () => {
                       </div>
                       <div className="space-y-3 flex-1 min-w-0">
                         {/* Text bubble */}
-                        <div className="bg-[var(--color-surface)] border border-[var(--color-border)] text-[var(--color-text)] px-4.5 py-3.5 rounded-2xl rounded-tl-xs text-sm shadow-xs leading-relaxed break-words">
-                          <MessageTextRenderer content={getLocalizedMessageText(msg, language)} />
+                        <div className="bg-[var(--color-surface)] border border-[var(--color-border)] text-[var(--color-text)] px-4.5 py-3.5 rounded-2xl rounded-tl-xs rtl:rounded-tl-2xl rtl:rounded-tr-xs text-sm shadow-xs leading-relaxed break-words">
+                          <MessageTextRenderer content={getLocalizedMessageText(msg, language, schemes)} />
 
                           {msg.actionButton && (
                             <div className="mt-3 pt-3 border-t border-[var(--color-border-subtle)]">
@@ -653,8 +763,8 @@ export const ChatPage: React.FC = () => {
                 </div>
               ))}
 
-              {/* Three animated dots for about 600 ms */}
-              {isTyping && (
+              {/* Three animated dots for about 600 ms (local engine) or while AI is fetching */}
+              {(isTyping || isAiLoading) && (
                 <div className="flex items-start gap-3 max-w-2xl">
                   <div className="w-7 h-7 rounded-lg bg-[#1F6B4A] text-[#FBF8F1] flex items-center justify-center shrink-0 shadow-xs mt-0.5">
                     <CheckSquare className="w-4 h-4 text-[#FBF8F1]" />
@@ -696,12 +806,12 @@ export const ChatPage: React.FC = () => {
                 placeholder={t.askPlaceholder || "Ask about a scheme or service"}
                 rows={1}
                 maxLength={1000}
-                className="w-full p-3.5 pr-24 bg-transparent text-sm text-[var(--color-text)] placeholder:text-[var(--color-muted)] focus:outline-hidden resize-none min-h-[48px] max-h-[180px]"
-                aria-label="Ask about a scheme or service"
+                className="w-full p-3.5 pr-24 rtl:pr-3.5 rtl:pl-24 bg-transparent text-sm text-[var(--color-text)] placeholder:text-[var(--color-muted)] focus:outline-hidden resize-none min-h-[48px] max-h-[180px]"
+                aria-label={t.askPlaceholder || "Ask about a scheme or service"}
               />
 
               {/* Action buttons inside input bar */}
-              <div className="absolute right-3 bottom-2.5 flex items-center gap-2">
+              <div className="absolute right-3 rtl:right-auto rtl:left-3 bottom-2.5 flex items-center gap-2">
                 {/* Voice Input Button */}
                 <div className="relative">
                   <button
@@ -719,7 +829,7 @@ export const ChatPage: React.FC = () => {
                   {micTooltip && (
                     <div
                       role="tooltip"
-                      className="absolute bottom-full right-0 mb-2 px-2.5 py-1 text-[11px] font-semibold text-[#FBF8F1] bg-[#1B2A22] rounded-md shadow-lg whitespace-nowrap animate-in fade-in duration-150 z-30"
+                      className="absolute bottom-full right-0 rtl:right-auto rtl:left-0 mb-2 px-2.5 py-1 text-[11px] font-semibold text-[#FBF8F1] bg-[#1B2A22] rounded-md shadow-lg whitespace-nowrap animate-in fade-in duration-150 z-30"
                     >
                       {t.voiceComingSoon || 'Voice input is coming soon'}
                     </div>
@@ -727,7 +837,7 @@ export const ChatPage: React.FC = () => {
                 </div>
 
                 {/* Send or Stop button */}
-                {isStreaming ? (
+                {isStreaming || isAiLoading ? (
                   <button
                     type="button"
                     onClick={handleStopStreaming}
@@ -741,7 +851,7 @@ export const ChatPage: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => handleSendMessage()}
-                    disabled={!inputText.trim() || isTyping}
+                    disabled={!inputText.trim() || isTyping || isAiLoading}
                     className="p-2.5 rounded-xl bg-[var(--color-primary)] hover:bg-[var(--color-primary-hover)] text-[#FBF8F1] transition-colors disabled:opacity-40 disabled:hover:bg-[var(--color-primary)] shadow-xs cursor-pointer"
                     aria-label={t.sendMessage || 'Send message'}
                   >

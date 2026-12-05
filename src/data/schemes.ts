@@ -324,14 +324,13 @@ export const MOCK_SCHEMES: Scheme[] = [
     name: 'National Scholarship Portal',
     shortName: 'NSP',
     aliases: [
-      'scholarship',
-      'scholarships',
       'nsp',
+      'nsp scholarship',
+      'nsp portal',
       'national scholarship',
-      'student scholarship',
+      'national scholarships',
       'national scholarship portal',
-      'post matric scholarship',
-      'pre matric scholarship'
+      'scholarships.gov.in'
     ],
     category: 'Students',
     level: 'central',

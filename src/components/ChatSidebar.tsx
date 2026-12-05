@@ -182,14 +182,14 @@ export const ChatSidebar: React.FC<Props> = ({ isOpen, onClose }) => {
 
           {/* Search chats */}
           <div className="relative">
-            <Search className="w-4 h-4 text-[var(--color-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
+            <Search className="w-4 h-4 text-[var(--color-muted)] absolute left-3 rtl:left-auto rtl:right-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder={t.searchChats || 'Search chats...'}
-              className="w-full pl-9 pr-3 py-2 text-xs rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] text-[var(--color-text)] focus:outline-hidden focus:ring-1 focus:ring-[var(--color-primary)]"
-              aria-label="Search chats"
+              className="w-full pl-9 rtl:pl-3 rtl:pr-9 pr-3 py-2 text-xs rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] text-[var(--color-text)] focus:outline-hidden focus:ring-1 focus:ring-[var(--color-primary)]"
+              aria-label={t.searchChats || 'Search chats...'}
             />
           </div>
         </div>
@@ -319,11 +319,11 @@ export const ChatSidebar: React.FC<Props> = ({ isOpen, onClose }) => {
                           <button
                             type="button"
                             onClick={() => handleSelectChat(chat.id)}
-                            className="flex items-center gap-2 flex-1 text-left min-w-0"
+                            className="flex items-center gap-2 flex-1 text-left rtl:text-right min-w-0"
                           >
                             <MessageSquare className="w-3.5 h-3.5 shrink-0 opacity-70" />
                             <span className="truncate">
-                              {(!chat.title || chat.title.toLowerCase() === 'new chat' || chat.title === 'ಹೊಸ ಚಾಟ್' || chat.title === 'नई चैट')
+                              {(!chat.title || chat.title.toLowerCase() === 'new chat' || chat.title === 'ಹೊಸ ಚಾಟ್' || chat.title === 'नई चैट' || chat.title === 'नवीन चॅट' || chat.title === 'نئی بات چیت' || chat.title === 'புதிய உரையாடல்')
                                 ? t.newChat
                                 : chat.title}
                             </span>
@@ -346,13 +346,13 @@ export const ChatSidebar: React.FC<Props> = ({ isOpen, onClose }) => {
                             {/* Dropdown Menu */}
                             {isMenuOpen && (
                               <div
-                                className="absolute right-0 top-full mt-1 z-50 w-32 bg-[var(--color-surface)] border border-[var(--color-border)] rounded-xl shadow-lg py-1 text-xs"
+                                className="absolute right-0 rtl:right-auto rtl:left-0 top-full mt-1 z-50 w-32 bg-[var(--color-surface)] border border-[var(--color-border)] rounded-xl shadow-lg py-1 text-xs"
                                 onClick={(e) => e.stopPropagation()}
                               >
                                 <button
                                   type="button"
                                   onClick={() => handleStartRename(chat.id, chat.title)}
-                                  className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[var(--color-surface-subtle)] text-[var(--color-text)] text-left"
+                                  className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[var(--color-surface-subtle)] text-[var(--color-text)] text-left rtl:text-right"
                                 >
                                   <Edit2 className="w-3 h-3 text-[var(--color-muted)]" />
                                   <span>{t.rename || 'Rename'}</span>
@@ -360,7 +360,7 @@ export const ChatSidebar: React.FC<Props> = ({ isOpen, onClose }) => {
                                 <button
                                   type="button"
                                   onClick={() => handleRequestDelete(chat.id)}
-                                  className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-rose-600 text-left"
+                                  className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-rose-600 text-left rtl:text-right"
                                 >
                                   <Trash2 className="w-3 h-3 text-rose-500" />
                                   <span>{t.delete || 'Delete'}</span>

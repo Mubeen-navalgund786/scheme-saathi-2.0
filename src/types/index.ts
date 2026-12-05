@@ -12,6 +12,42 @@ export type SchemeCategory =
   | 'Seniors' 
   | 'Other';
 
+export type CitizenServiceCategory =
+  | 'Identity'
+  | 'Taxation'
+  | 'Civil Supplies & Ration'
+  | 'Revenue & Certificates'
+  | 'Electoral'
+  | 'Passport & Travel'
+  | 'Other';
+
+export interface CitizenService {
+  id: string; // slug identifier for routing & matching
+  dbId?: string; // UUID from database
+  slug: string;
+  title: string;
+  shortName?: string;
+  department: string;
+  serviceCategory: CitizenServiceCategory | string;
+  level: 'central' | 'state';
+  state?: string | null;
+  description: string;
+  eligibility?: string | null;
+  requiredDocuments: string[];
+  applicationSteps?: string[];
+  turnaroundDays?: number | null;
+  serviceFee?: string | null;
+  officialUrl: string;
+  trackingUrl?: string | null;
+  offlineCenters?: string | null;
+  aliases: string[];
+  isVerified?: boolean;
+  isPublished?: boolean;
+  lastVerifiedAt?: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+}
+
 export interface Scheme {
   id: string;
   name: string;
@@ -106,6 +142,9 @@ export interface ChatMessage {
   isSafetyWarning?: boolean;
   intent?: string;
   targetSchemeId?: string;
+  targetServiceId?: string;
+  services?: CitizenService[];
+  serviceIds?: string[];
   language?: SupportedLanguage;
   translations?: Partial<Record<SupportedLanguage, string>>;
 }
